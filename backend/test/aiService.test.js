@@ -151,6 +151,18 @@ test("getModelName reflects the configured model", () => {
     assert.equal(getModelName(), "test-model");
 });
 
+test("asks for complete, structured answers instead of a single paragraph", async () => {
+    reset();
+    queueResponses(JSON.stringify(textAnswer));
+
+    await getResponse([{ role: "user", content: "Explain photosynthesis." }]);
+
+    const systemPrompt = requests[0].body.messages[0].content;
+    assert.match(systemPrompt, /Answer depth/);
+    assert.match(systemPrompt, /never a single short paragraph/i);
+    assert.match(systemPrompt, /explanatory questions must be answered in depth/i);
+});
+
 test("accepts a valid chart response", async () => {
     reset();
     queueResponses(JSON.stringify(chart));

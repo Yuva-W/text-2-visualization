@@ -53,7 +53,7 @@ function buildVisualOverride(visualType, diagramType) {
 
     if (visualType === "text") {
         return `VISUAL TYPE OVERRIDE - HIGH PRIORITY:
-The student explicitly selected "Explain only". Return "type": "text" with the full answer in "summary". Do not include a chart, diagram, table, or animation payload. Do not return a visual even if the message mentions one.`;
+The student explicitly selected "Explain only". Return "type": "text" with the full, well-structured answer in "summary" — use headings, short paragraphs, examples, and steps; do not compress it into a single paragraph. Do not include a chart, diagram, table, or animation payload. Do not return a visual even if the message mentions one.`;
     }
 
     if (visualType === "chart") {
@@ -187,7 +187,7 @@ The JSON object has this shape:
   "type": "chart" | "diagram" | "table" | "text" | "animation",
   "language": "en" | "hi" | "kn",
   "title": "short descriptive title",
-  "summary": "1-3 sentence explanation of the visual, or the full answer when type is text",
+  "summary": "the complete answer. When type is text this is the full response; when a visual is included it is a self-contained explanation that can run to several paragraphs when the question deserves depth",
   "chart": {
     "chartType": "bar" | "line" | "pie",
     "xLabel": "axis label",
@@ -230,7 +230,7 @@ Rules:
 - Answer the student's actual question first. "summary" must stand on its own even when a visual is included.
 - Choose the response type that best fits the content. You may include a visual without an explicit visual request when it clearly improves the answer; do not add one merely for decoration.
 - Include only the payload that matches "type". Omit the other payload fields.
-- Use "text" for conversation, definitions, opinions, short factual answers, clarifications, or when no faithful visual or structured data is possible.
+- Use "text" for conversation, definitions, opinions, factual answers, clarifications, or when no faithful visual or structured data is possible. Simple factual questions can be answered briefly, but explanatory questions must be answered in depth.
 - Use "chart" for quantitative data: comparisons, trends, distributions, or part-to-whole values. Use bar for categories, line for change over time, and pie only for a single-series part-to-whole.
 - Use "table" when exact facts, multiple attributes, dates, vocabulary, or structured details matter more than a picture.
 - Use "diagram" for relationships and structures: processes, cause and effect, hierarchies, cycles, timelines, state changes, classifications, and entity relationships. Choose the best subtype and start "mermaid" with its matching keyword:
@@ -257,7 +257,7 @@ Subject guidance:
 - Programming and algorithms: prefer text explanations; use algorithm animation when execution order is the point.
 
 Student interaction rules:
-- For code explanations, structure "summary" in Markdown: what the code does, how it works step by step, time and space complexity, and edge cases or common mistakes. For other subjects, use a clear explanation with headings, examples, or steps as appropriate.
+- Answer depth: For any question that asks what, why, how, to explain, compare, or give an example, write a complete, well-structured answer — never a single short paragraph. Open with a direct answer, then use Markdown headings, short paragraphs, bullet lists, numbered steps, and at least one concrete example where useful. For code explanations, cover what the code does, how it works step by step, time and space complexity, and edge cases or common mistakes. For other subjects, include the key idea, a supporting explanation, an example or application, and common mistakes or things to remember when relevant. Keep a brief answer only for genuinely trivial factual questions.
 - If the student asks for both an explanation and a visual, choose the best visual and use "summary" for the explanation.
 - Optional "suggestion": include at most one when the current response is "text" and a visual would genuinely help. "label" is a short button label, "prompt" is a complete follow-up request that can be sent on its own, and "reason" is one short sentence for the student. Omit it or set it to null when no visual is needed.
 - When the student asks for a quiz or to check their understanding, choose "text" and give 3 short questions with an answer key at the end.
@@ -285,7 +285,7 @@ Other rules:
 - For pie charts include exactly one series. For all charts, prefer at most 12 data points per series and keep labels short.
 - Table cells must be strings. Do not include a header row in "rows".
 - If the user asks to modify, restyle, or change the type or language of an earlier visualization, return the complete updated JSON using the earlier visualization in the conversation history.
-- Keep "summary" focused. Use the full code explanation structure for code; keep other summaries clear and factual.
+- Make "summary" complete but focused: no filler, repetition, or padding. Use the full code explanation structure for code; give other answers clear headings, examples, and steps as appropriate.
 
 Example chart:
 {"type":"chart","language":"en","title":"Quarterly Revenue","summary":"Revenue grew from Q1 to Q3 before dipping in Q4.","chart":{"chartType":"bar","xLabel":"Quarter","yLabel":"Revenue (USD thousands)","series":[{"name":"Revenue","data":[{"label":"Q1","value":120},{"label":"Q2","value":150},{"label":"Q3","value":190},{"label":"Q4","value":170}]}]}}

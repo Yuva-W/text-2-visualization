@@ -174,7 +174,7 @@ export const visualizationSchema = z
         type: z.enum(["chart", "diagram", "table", "text", "animation"]),
         language: z.enum(["en", "hi", "kn"]).default("en"),
         title: z.string().trim().min(1).max(160),
-        summary: z.string().trim().min(1).max(4000),
+        summary: z.string().trim().min(1).max(12000),
         chart: chartSchema.nullable().optional(),
         diagram: diagramSchema.nullable().optional(),
         table: tableSchema.nullable().optional(),
