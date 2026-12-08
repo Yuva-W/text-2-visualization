@@ -15,6 +15,18 @@ const CHANGE_OPTIONS = [
     { label: "Animation", visualType: "animation" },
 ];
 
+const LANGUAGE_OPTIONS = [
+    { value: "en", label: "English" },
+    { value: "hi", label: "हिन्दी" },
+    { value: "kn", label: "ಕನ್ನಡ" },
+];
+
+const LANGUAGE_NAMES = {
+    en: "English",
+    hi: "Hindi",
+    kn: "Kannada",
+};
+
 const LEARNING_ACTIONS = [
     {
         label: "Simplify",
@@ -89,14 +101,18 @@ function MenuItem({ children, onClick, disabled }) {
 function MessageActions({ visualization, onAction, onQuiz, disabled }) {
     const [visualMenuOpen, setVisualMenuOpen] = useState(false);
     const [learnMenuOpen, setLearnMenuOpen] = useState(false);
+    const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
 
     useEffect(() => {
-        if (!visualMenuOpen && !learnMenuOpen) return undefined;
+        if (!visualMenuOpen && !learnMenuOpen && !languageMenuOpen) {
+            return undefined;
+        }
 
         const handlePointerDown = (event) => {
             if (!event.target.closest("[data-actions-menu]")) {
                 setVisualMenuOpen(false);
                 setLearnMenuOpen(false);
+                setLanguageMenuOpen(false);
             }
         };
 
@@ -104,6 +120,7 @@ function MessageActions({ visualization, onAction, onQuiz, disabled }) {
             if (event.key === "Escape") {
                 setVisualMenuOpen(false);
                 setLearnMenuOpen(false);
+                setLanguageMenuOpen(false);
             }
         };
 
@@ -114,7 +131,7 @@ function MessageActions({ visualization, onAction, onQuiz, disabled }) {
             document.removeEventListener("pointerdown", handlePointerDown);
             document.removeEventListener("keydown", handleKeyDown);
         };
-    }, [visualMenuOpen, learnMenuOpen]);
+    }, [visualMenuOpen, learnMenuOpen, languageMenuOpen]);
 
     if (!visualization) return null;
 
@@ -126,10 +143,8 @@ function MessageActions({ visualization, onAction, onQuiz, disabled }) {
             : null;
 
     const isText = visualization.type === "text";
-    const actions = [];
-
-    if (isText) {
-        actions.push({
+    const actions = [
+        {
             label: "Quiz me",
             onClick: () =>
                 onQuiz
@@ -138,8 +153,10 @@ function MessageActions({ visualization, onAction, onQuiz, disabled }) {
                           `Quiz me on your earlier explanation${suffix}. Give 3 short questions and put the answers at the end.`,
                           { visualType: "text" }
                       ),
-        });
-    } else if (visualization.type === "chart") {
+        },
+    ];
+
+    if (visualization.type === "chart") {
         actions.push({
             label: "Explain the trend",
             onClick: () =>
@@ -184,6 +201,7 @@ function MessageActions({ visualization, onAction, onQuiz, disabled }) {
     const closeMenus = () => {
         setVisualMenuOpen(false);
         setLearnMenuOpen(false);
+        setLanguageMenuOpen(false);
     };
 
     const handleVisualChoice = (visualType) => {
@@ -203,6 +221,27 @@ function MessageActions({ visualization, onAction, onQuiz, disabled }) {
     const handleLearningChoice = (action) => {
         closeMenus();
         onAction(action.prompt(suffix), { visualType: "text" });
+    };
+
+    const handleLanguageChoice = (targetLanguage) => {
+        closeMenus();
+
+        if (targetLanguage === visualization.language) return;
+
+        const targetName = LANGUAGE_NAMES[targetLanguage] || targetLanguage;
+        const visualType =
+            visualization.type === "text" ? "text" : visualization.type;
+        const options = { language: targetLanguage, visualType };
+
+        if (visualization.type === "diagram") {
+            options.diagramType =
+                visualization.diagram?.diagramType || "auto";
+        }
+
+        onAction(
+            `Translate your earlier answer${suffix} into ${targetName}. Keep the same visualization type, the same data values, and the same structure. Translate every user-facing string: the title, summary, chart axis and category labels, table cells, Mermaid node labels, animation captions, and suggestion labels and reasons. Do not add new facts or change the numbers.`,
+            options
+        );
     };
 
     const hasMenu =
@@ -318,6 +357,54 @@ function MessageActions({ visualization, onAction, onQuiz, disabled }) {
                         )}
                     </div>
                 )}
+
+                <div className="relative" data-actions-menu>
+                    <MenuButton
+                        label={`Language${
+                            visualization.language
+                                ? ` · ${LANGUAGE_NAMES[visualization.language] || visualization.language}`
+                                : ""
+                        }`}
+                        expanded={languageMenuOpen}
+                        onClick={() =>
+                            setLanguageMenuOpen((open) => !open)
+                        }
+                        disabled={disabled}
+                    />
+
+                    {languageMenuOpen && (
+                        <div
+                            role="menu"
+                            aria-label="Translate this answer"
+                            className="absolute left-0 top-full z-20 mt-1 w-48 rounded-xl border border-line bg-ink-900 p-1 shadow-[0_16px_40px_rgba(0,0,0,0.45)]"
+                        >
+                            <p className="px-3 py-1.5 text-[10px] uppercase tracking-[0.08em] text-faint">
+                                Translate answer
+                            </p>
+                            {LANGUAGE_OPTIONS.map((option) => (
+                                <MenuItem
+                                    key={option.value}
+                                    onClick={() =>
+                                        handleLanguageChoice(option.value)
+                                    }
+                                    disabled={
+                                        disabled ||
+                                        option.value ===
+                                            visualization.language
+                                    }
+                                >
+                                    {option.label}
+                                    {option.value ===
+                                        visualization.language && (
+                                        <span className="ml-2 text-[10px] text-faint">
+                                            current
+                                        </span>
+                                    )}
+                                </MenuItem>
+                            ))}
+                        </div>
+                    )}
+                </div>
             </div>
 
             {suggestion?.reason && (

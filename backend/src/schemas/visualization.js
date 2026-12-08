@@ -47,6 +47,26 @@ const suggestionSchema = z.object({
     reason: z.string().trim().max(200).optional(),
 });
 
+// Optional curated practice metadata. Demo fixtures use this to guarantee an
+// accurate exercise; diagrams without it get one generated from the Mermaid
+// source and the student's notes.
+const practiceConnectionSchema = z.object({
+    id: z.string().trim().min(1).max(60).optional(),
+    from: z.string().trim().min(1).max(80),
+    to: z.string().trim().min(1).max(80),
+    label: z.string().trim().min(1).max(160).optional(),
+    toLabel: z.string().trim().min(1).max(80).optional(),
+    evidence: z.string().trim().min(1).max(600).optional(),
+    hint: z.string().trim().max(300).optional(),
+    explanation: z.string().trim().max(800).optional(),
+});
+
+export const practiceSchema = z.object({
+    title: z.string().trim().min(1).max(160).optional(),
+    instructions: z.string().trim().min(1).max(500).optional(),
+    connections: z.array(practiceConnectionSchema).min(1).max(5),
+});
+
 const highlightIndexesSchema = z
     .array(z.coerce.number().int().min(0).max(19))
     .max(20)
@@ -160,6 +180,7 @@ export const visualizationSchema = z
         table: tableSchema.nullable().optional(),
         animation: animationSchema.nullable().optional(),
         suggestion: suggestionSchema.nullable().optional(),
+        practice: practiceSchema.nullable().optional(),
     })
     .superRefine((value, ctx) => {
         if (value.type === "chart" && !value.chart) {

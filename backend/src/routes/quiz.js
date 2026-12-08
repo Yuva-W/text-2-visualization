@@ -4,6 +4,9 @@ import { generateQuiz } from "../services/aiService.js";
 import Thread from "../models/Thread.js";
 import Quiz from "../models/Quiz.js";
 import QuizAttempt from "../models/QuizAttempt.js";
+import PracticeAttempt from "../models/PracticeAttempt.js";
+import { summarizePracticeAttempts } from "../services/practiceService.js";
+import { buildStudyReview } from "../services/studyReview.js";
 
 const router = express.Router();
 
@@ -159,6 +162,122 @@ router.post("/quiz", async (req, res) => {
     }
 });
 
+// Load a stored quiz so it can be reopened from progress without spending
+// model tokens. The public shape still omits the answer key.
+router.get("/quiz/:quizId", async (req, res) => {
+    const { quizId } = req.params;
+    const { sessionId } = req.query;
+
+    if (!isValidSessionId(sessionId)) {
+        return res.status(400).json({
+            error: `sessionId is required and must be at most ${MAX_SESSION_ID_LENGTH} characters`,
+        });
+    }
+
+    try {
+        const quiz = await Quiz.findOne({
+            quizId,
+            sessionId: sessionId.trim(),
+        });
+
+        if (!quiz) {
+            return res.status(404).json({ error: "quiz not found" });
+        }
+
+        return res.status(200).json({ quiz: toPublicQuiz(quiz) });
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({
+            error: "failed to load the quiz",
+        });
+    }
+});
+
+// Build a private visual review and a fresh follow-up quiz for a missed attempt.
+router.post("/quiz/attempts/:attemptId/review", async (req, res) => {
+    const { attemptId } = req.params;
+    const { sessionId } = req.body || {};
+
+    if (!isValidSessionId(sessionId)) {
+        return res.status(400).json({
+            error: `sessionId is required and must be at most ${MAX_SESSION_ID_LENGTH} characters`,
+        });
+    }
+
+    const cleanSessionId = sessionId.trim();
+
+    try {
+        const attempt = await QuizAttempt.findOne({
+            attemptId,
+            sessionId: cleanSessionId,
+        });
+
+        if (!attempt) {
+            return res.status(404).json({ error: "attempt not found" });
+        }
+
+        const existing = await Quiz.findOne({
+            reviewOfAttemptId: attemptId,
+        });
+
+        if (existing) {
+            return res.status(200).json({
+                visual: existing.reviewVisual,
+                quiz: toPublicQuiz(existing),
+            });
+        }
+
+        const quiz = await Quiz.findOne({ quizId: attempt.quizId });
+
+        if (!quiz || quiz.sessionId !== cleanSessionId) {
+            return res.status(404).json({ error: "quiz not found" });
+        }
+
+        const thread = await Thread.findOne({ threadId: quiz.threadId });
+
+        if (!thread) {
+            return res.status(404).json({ error: "thread not found" });
+        }
+
+        const context = findQuizContext(thread, quiz.messageIndex);
+        const { reviewVisual, followUp } = await buildStudyReview(
+            quiz,
+            attempt,
+            context
+        );
+
+        const reviewQuiz = await Quiz.create({
+            quizId: randomUUID(),
+            threadId: quiz.threadId,
+            messageIndex: quiz.messageIndex,
+            sessionId: cleanSessionId,
+            language: quiz.language,
+            title: followUp.title,
+            topic: followUp.topic || quiz.topic || quiz.title,
+            questions: followUp.questions.map((question) => ({
+                ...question,
+                concept:
+                    question.concept || quiz.topic || quiz.title,
+            })),
+            reviewOfAttemptId: attemptId,
+            reviewVisual,
+            baselineScore: attempt.score,
+        });
+
+        return res.status(200).json({
+            visual: reviewVisual,
+            quiz: toPublicQuiz(reviewQuiz),
+        });
+    } catch (error) {
+        console.log(error);
+        return res.status(error.status || 502).json({
+            error:
+                error.message ||
+                "failed to prepare a review for this attempt",
+        });
+    }
+});
+
 // Grade and store an attempt. The answer key stays on the server.
 router.post("/quiz/:quizId/attempt", async (req, res) => {
     const { quizId } = req.params;
@@ -173,8 +292,54 @@ router.post("/quiz/:quizId/attempt", async (req, res) => {
     try {
         const quiz = await Quiz.findOne({ quizId });
 
-        if (!quiz) {
+        if (!quiz || quiz.sessionId !== sessionId.trim()) {
             return res.status(404).json({ error: "quiz not found" });
+        }
+
+        const baselineScore =
+            quiz.baselineScore === null ||
+            quiz.baselineScore === undefined
+                ? null
+                : quiz.baselineScore;
+
+        // A review follow-up is a single paired check. Re-submitting it returns
+        // the original result instead of inflating the attempt history.
+        if (baselineScore !== null) {
+            const existingAttempt = await QuizAttempt.findOne({
+                quizId,
+                sessionId: sessionId.trim(),
+            });
+
+            if (existingAttempt) {
+                const existingResults = quiz.questions.map(
+                    (question, index) => {
+                        const stored =
+                            existingAttempt.results?.[index] || {};
+
+                        return {
+                            index,
+                            prompt: question.prompt,
+                            selectedIndex: stored.selectedIndex ?? null,
+                            correct: Boolean(stored.correct),
+                            correctIndex: question.correctIndex,
+                            explanation: question.explanation,
+                            concept:
+                                stored.concept ||
+                                question.concept ||
+                                quiz.topic ||
+                                quiz.title,
+                        };
+                    }
+                );
+
+                return res.status(200).json({
+                    attemptId: existingAttempt.attemptId,
+                    score: existingAttempt.score,
+                    total: quiz.questions.length,
+                    baselineScore,
+                    results: existingResults,
+                });
+            }
         }
 
         if (
@@ -229,18 +394,59 @@ router.post("/quiz/:quizId/attempt", async (req, res) => {
             results: results.map((result) => ({
                 concept: result.concept,
                 correct: result.correct,
+                selectedIndex: result.selectedIndex,
             })),
+            baselineScore,
         });
 
         return res.status(200).json({
             attemptId,
             score,
             total: quiz.questions.length,
+            baselineScore,
             results,
         });
     } catch (error) {
         console.log(error);
         return res.status(500).json({ error: "failed to grade the quiz" });
+    }
+});
+
+// Reset the anonymous progress dashboard for one browser session.
+router.delete("/progress", async (req, res) => {
+    const { sessionId } = req.query;
+
+    if (!isValidSessionId(sessionId)) {
+        return res.status(400).json({
+            error: `sessionId is required and must be at most ${MAX_SESSION_ID_LENGTH} characters`,
+        });
+    }
+
+    const cleanSessionId = sessionId.trim();
+
+    try {
+        const [quizResult, practiceResult, reviewResult] = await Promise.all([
+            QuizAttempt.deleteMany({ sessionId: cleanSessionId }),
+            PracticeAttempt.deleteMany({ sessionId: cleanSessionId }),
+            Quiz.deleteMany({
+                sessionId: cleanSessionId,
+                reviewOfAttemptId: { $ne: null },
+            }),
+        ]);
+
+        return res.status(200).json({
+            ok: true,
+            deleted: {
+                quizAttempts: quizResult.deletedCount || 0,
+                practiceAttempts: practiceResult.deletedCount || 0,
+                reviewQuizzes: reviewResult.deletedCount || 0,
+            },
+        });
+    } catch (error) {
+        console.log(error);
+        return res.status(500).json({
+            error: "failed to clear progress",
+        });
     }
 });
 
@@ -256,6 +462,13 @@ router.get("/progress", async (req, res) => {
 
     try {
         const attempts = await QuizAttempt.find({ sessionId: sessionId.trim() })
+            .sort({ createdAt: -1 })
+            .limit(100)
+            .lean();
+
+        const practiceAttempts = await PracticeAttempt.find({
+            sessionId: sessionId.trim(),
+        })
             .sort({ createdAt: -1 })
             .limit(100)
             .lean();
@@ -342,15 +555,34 @@ router.get("/progress", async (req, res) => {
             .sort((a, b) => a.accuracy - b.accuracy)
             .slice(0, 5);
 
-        const recent = attempts.slice(0, 10).map((attempt) => ({
-            attemptId: attempt.attemptId,
-            quizTitle: attempt.quizTitle,
-            topic: attempt.topic,
-            language: attempt.language,
-            score: attempt.score,
-            total: attempt.total,
-            createdAt: attempt.createdAt,
-        }));
+        const recentAttempts = attempts.slice(0, 10);
+        const recentQuizzes = await Quiz.find({
+            quizId: { $in: recentAttempts.map((attempt) => attempt.quizId) },
+        })
+            .select("quizId threadId messageIndex")
+            .lean();
+        const recentQuizMap = new Map(
+            recentQuizzes.map((quiz) => [quiz.quizId, quiz])
+        );
+        const recent = recentAttempts.map((attempt) => {
+            const quiz = recentQuizMap.get(attempt.quizId);
+
+            return {
+                attemptId: attempt.attemptId,
+                quizId: attempt.quizId,
+                threadId: quiz?.threadId || null,
+                messageIndex: Number.isInteger(quiz?.messageIndex)
+                    ? quiz.messageIndex
+                    : null,
+                quizTitle: attempt.quizTitle,
+                topic: attempt.topic,
+                language: attempt.language,
+                score: attempt.score,
+                total: attempt.total,
+                baselineScore: attempt.baselineScore ?? null,
+                createdAt: attempt.createdAt,
+            };
+        });
 
         return res.status(200).json({
             totalAttempts,
@@ -359,6 +591,7 @@ router.get("/progress", async (req, res) => {
             topics,
             weakConcepts,
             recent,
+            practice: summarizePracticeAttempts(practiceAttempts),
         });
     } catch (error) {
         console.log(error);

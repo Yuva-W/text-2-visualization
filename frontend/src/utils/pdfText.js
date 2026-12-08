@@ -1,7 +1,6 @@
-import { MAX_MESSAGE_LENGTH } from "./limits.js";
-
 export const PDF_MAX_FILE_BYTES = 10 * 1024 * 1024;
-export const PDF_MAX_PAGES = 50;
+export const PDF_MAX_PAGES = 200;
+export const PDF_DOCUMENT_MAX_CHARS = 2_000_000;
 export const PDF_MIN_IMPORT_CHARS = 100;
 
 let pdfjsPromise = null;
@@ -53,29 +52,6 @@ export function normalizePdfText(value) {
         .replace(/[ \t]{2,}/g, " ")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
-}
-
-export function mergePdfText(
-    draft,
-    imported,
-    maxChars = MAX_MESSAGE_LENGTH
-) {
-    const base = String(draft || "").trimEnd();
-    const separator = base ? "\n\n" : "";
-    const available = Math.max(0, maxChars - base.length - separator.length);
-
-    if (available < PDF_MIN_IMPORT_CHARS) {
-        throw new PdfImportError(
-            "There is not enough room in the message for this PDF. Clear some text and try again."
-        );
-    }
-
-    const text = String(imported || "").slice(0, available);
-
-    return {
-        text: `${base}${separator}${text}`,
-        clipped: text.length < String(imported || "").length,
-    };
 }
 
 function pageTextFromItems(items) {
@@ -141,28 +117,31 @@ function toPdfImportError(error) {
     );
 }
 
-export async function extractPdfText(
+// Extract every readable page for browser-side retrieval. The document is
+// stored in IndexedDB and only relevant excerpts are sent to the model, so
+// this does not clip to the chat message limit.
+export async function extractPdfPages(
     file,
-    { maxChars = MAX_MESSAGE_LENGTH, onProgress } = {}
+    {
+        maxPages = PDF_MAX_PAGES,
+        maxChars = PDF_DOCUMENT_MAX_CHARS,
+        onProgress,
+    } = {}
 ) {
     validatePdfFile(file);
 
-    const limit = Math.min(
-        MAX_MESSAGE_LENGTH,
-        Math.floor(maxChars) || 0
+    const pageLimit = Math.max(1, Math.floor(maxPages) || PDF_MAX_PAGES);
+    const charLimit = Math.max(
+        PDF_MIN_IMPORT_CHARS,
+        Math.floor(maxChars) || PDF_DOCUMENT_MAX_CHARS
     );
-
-    if (limit < PDF_MIN_IMPORT_CHARS) {
-        throw new PdfImportError(
-            "There is not enough room in the message for this PDF. Clear some text and try again."
-        );
-    }
 
     let pdfjs;
     let loadingTask = null;
 
     try {
         onProgress?.({ stage: "loading", page: 0, totalPages: 0 });
+
         try {
             pdfjs = await getPdfjs();
         } catch {
@@ -177,15 +156,14 @@ export async function extractPdfText(
             isEvalSupported: false,
         });
         const pdf = await loadingTask.promise;
-
         const pageCount = pdf.numPages;
 
         if (!pageCount) {
             throw new PdfImportError("This PDF does not contain any pages.");
         }
 
-        const pagesToRead = Math.min(pageCount, PDF_MAX_PAGES);
-        const chunks = [];
+        const pagesToRead = Math.min(pageCount, pageLimit);
+        const pages = [];
         let used = 0;
         let pagesRead = 0;
         let charLimitHit = false;
@@ -206,35 +184,28 @@ export async function extractPdfText(
 
             if (!pageText) continue;
 
-            const header =
-                pageCount > 1 ? `--- Page ${pageNumber} ---\n` : "";
-            const chunk = `${chunks.length ? "\n\n" : ""}${header}${pageText}`;
-            const remaining = limit - used;
+            const remaining = charLimit - used;
 
             if (remaining <= 0) {
                 charLimitHit = true;
                 break;
             }
 
-            if (chunk.length > remaining) {
-                chunks.push(chunk.slice(0, remaining));
-                used = limit;
-                charLimitHit = true;
-                break;
-            }
+            const text =
+                pageText.length > remaining
+                    ? pageText.slice(0, remaining)
+                    : pageText;
 
-            chunks.push(chunk);
-            used += chunk.length;
+            pages.push({ pageNumber, text });
+            used += text.length;
 
-            if (used >= limit && pageNumber < pagesToRead) {
+            if (text.length < pageText.length) {
                 charLimitHit = true;
                 break;
             }
         }
 
-        const text = chunks.join("").trim();
-
-        if (!text) {
+        if (!pages.length) {
             throw new PdfImportError(
                 "No selectable text was found. This looks like a scanned PDF; run OCR first or paste the text manually."
             );
@@ -243,10 +214,10 @@ export async function extractPdfText(
         const pageLimitHit = pagesToRead < pageCount;
 
         return {
-            text,
+            pages,
             pageCount,
             pagesRead,
-            chars: text.length,
+            chars: used,
             truncated: charLimitHit || pageLimitHit,
             charLimitHit,
             pageLimitHit,

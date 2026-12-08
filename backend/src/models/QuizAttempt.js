@@ -4,6 +4,7 @@ const quizResultSchema = new mongoose.Schema(
     {
         concept: { type: String, default: "" },
         correct: { type: Boolean, required: true },
+        selectedIndex: { type: Number, default: null },
     },
     { _id: false }
 );
@@ -49,6 +50,10 @@ const quizAttemptSchema = new mongoose.Schema({
     results: {
         type: [quizResultSchema],
         default: [],
+    },
+    baselineScore: {
+        type: Number,
+        default: null,
     },
     createdAt: {
         type: Date,

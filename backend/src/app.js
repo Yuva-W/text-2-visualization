@@ -3,6 +3,7 @@ import "dotenv/config";
 import cors from 'cors';
 import chat from "./routes/chat.js";
 import quiz from "./routes/quiz.js";
+import practice from "./routes/practice.js";
 
 const app = express();
 
@@ -15,6 +16,7 @@ app.use(cors());
 
 app.use("/", chat);
 app.use("/", quiz);
+app.use("/", practice);
 
 // Keep API errors JSON so the frontend can always show a useful message
 // instead of failing while parsing Express's default HTML error page.

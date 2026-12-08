@@ -1,4 +1,5 @@
 import { useState } from "react";
+import StudyReview, { ScoreComparison } from "./StudyReview.jsx";
 
 const LANGUAGE_LABELS = {
     en: "English",
@@ -28,6 +29,7 @@ function QuizCard({
     onSubmit,
     onRetake,
     onNewQuiz,
+    onBeginReview,
     onClose,
 }) {
     const questions = quiz?.questions || [];
@@ -41,10 +43,16 @@ function QuizCard({
     const allAnswered =
         questions.length > 0 &&
         answers.every((answer) => Number.isInteger(answer));
+    const answeredCount = answers.filter((answer) =>
+        Number.isInteger(answer)
+    ).length;
     const percent =
         result && result.total
             ? Math.round((result.score / result.total) * 100)
             : 0;
+    const isReviewFollowUp =
+        result?.baselineScore !== null &&
+        result?.baselineScore !== undefined;
 
     const updateAnswer = (questionIndex, optionIndex) => {
         setAnswers((current) => {
@@ -175,6 +183,14 @@ function QuizCard({
                                         style={{ width: `${percent}%` }}
                                     />
                                 </div>
+                                {result.baselineScore !== null &&
+                                    result.baselineScore !== undefined && (
+                                        <ScoreComparison
+                                            before={result.baselineScore}
+                                            after={result.score}
+                                            total={result.total}
+                                        />
+                                    )}
                             </div>
                         )}
 
@@ -338,6 +354,16 @@ function QuizCard({
                             })}
                         </div>
 
+                        {result &&
+                            !isReviewFollowUp &&
+                            result.score < result.total &&
+                            typeof onBeginReview === "function" && (
+                                <StudyReview
+                                    attemptId={result.attemptId}
+                                    onBegin={onBeginReview}
+                                />
+                            )}
+
                         <div className="mt-4 flex flex-wrap items-center gap-2">
                             {!results ? (
                                 <button
@@ -352,13 +378,15 @@ function QuizCard({
                                 </button>
                             ) : (
                                 <>
-                                    <button
-                                        type="button"
-                                        onClick={onRetake}
-                                        className="rounded-lg bg-signal px-4 py-2 text-sm font-semibold text-ink-950 transition hover:bg-signal-dim"
-                                    >
-                                        Retake
-                                    </button>
+                                    {!isReviewFollowUp && (
+                                        <button
+                                            type="button"
+                                            onClick={onRetake}
+                                            className="rounded-lg bg-signal px-4 py-2 text-sm font-semibold text-ink-950 transition hover:bg-signal-dim"
+                                        >
+                                            Retake
+                                        </button>
+                                    )}
                                     <button
                                         type="button"
                                         onClick={onNewQuiz}
@@ -373,7 +401,7 @@ function QuizCard({
                                 <span className="text-[11px] text-faint">
                                     {allAnswered
                                         ? "Ready to submit"
-                                        : "Answer every question to submit"}
+                                        : `${answeredCount} of ${questions.length} answered`}
                                 </span>
                             )}
                         </div>

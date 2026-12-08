@@ -9,6 +9,7 @@ import {
     exportSvg,
     slugify,
 } from "../utils/export.js";
+import { DIAGRAM_PRACTICE_ENABLED } from "../config/features.js";
 
 const TYPE_LABELS = {
     chart: "Chart",
@@ -43,7 +44,13 @@ const ANIMATION_LABELS = {
 const EXPORT_BUTTON_CLASS =
     "rounded-md border border-line bg-ink-800 px-2 py-1 font-mono text-[9px] uppercase tracking-[0.14em] text-mist transition hover:border-glacier/50 hover:text-chalk";
 
-function VisualizationPanel({ visualization }) {
+function VisualizationPanel({
+    visualization,
+    maskedNodeIds,
+    highlightIds,
+    practiceActive = false,
+    onPractise,
+}) {
     const containerRef = useRef(null);
     const [exportError, setExportError] = useState("");
 
@@ -70,6 +77,13 @@ function VisualizationPanel({ visualization }) {
                 ? ANIMATION_LABELS[animation?.animationType] ||
                   animation?.animationType
                 : `${table?.rows?.length || 0} rows`;
+
+    const canPractise =
+        DIAGRAM_PRACTICE_ENABLED &&
+        type === "diagram" &&
+        (diagram?.diagramType === "flowchart" ||
+            diagram?.diagramType === "state") &&
+        typeof onPractise === "function";
 
     const handleExport = async (format) => {
         setExportError("");
@@ -117,6 +131,21 @@ function VisualizationPanel({ visualization }) {
                 </div>
 
                 <div className="flex items-center gap-2">
+                    {canPractise && (
+                        <button
+                            type="button"
+                            onClick={onPractise}
+                            aria-pressed={practiceActive}
+                            className={`rounded-md border px-2 py-1 font-mono text-[9px] tracking-[0.14em] transition ${
+                                practiceActive
+                                    ? "border-signal/60 bg-signal/20 text-signal"
+                                    : "border-signal/35 bg-signal/10 text-signal hover:border-signal/60 hover:bg-signal/15"
+                            }`}
+                        >
+                            Practise
+                        </button>
+                    )}
+
                     {(type === "chart" || type === "diagram") && (
                         <>
                             <button
@@ -157,7 +186,11 @@ function VisualizationPanel({ visualization }) {
             <div ref={containerRef} className="p-4">
                 {type === "chart" && chart && <ChartView chart={chart} />}
                 {type === "diagram" && diagram && (
-                    <DiagramView code={diagram.mermaid} />
+                    <DiagramView
+                        code={diagram.mermaid}
+                        maskedNodeIds={maskedNodeIds}
+                        highlightIds={highlightIds}
+                    />
                 )}
                 {type === "table" && table && <TableView table={table} />}
                 {type === "animation" && animation && (

@@ -28,6 +28,15 @@ const COLORS = [
 
 const CHART_TYPES = ["bar", "line", "pie"];
 
+// Recharts animates on mount. A short, consistent entrance makes a new chart
+// feel alive without delaying the answer, and the key on each chart remounts
+// it when the user switches chart type so the animation replays.
+const ANIMATION = {
+    animationDuration: 650,
+    animationBegin: 40,
+    animationEasing: "ease-out",
+};
+
 function ChartView({ chart }) {
     const [chartType, setChartType] = useState(chart.chartType);
     const supportsPie = (chart.series?.length || 0) === 1;
@@ -124,11 +133,13 @@ function ChartView({ chart }) {
             <div className="h-80 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                     {chartType === "pie" ? (
-                        <PieChart>
+                        <PieChart key={`pie-${chartType}`}>
                             <Pie
                                 data={pieData}
                                 dataKey="value"
                                 nameKey="name"
+                                isAnimationActive
+                                {...ANIMATION}
                                 innerRadius="35%"
                                 outerRadius="75%"
                                 paddingAngle={2}
@@ -174,7 +185,10 @@ function ChartView({ chart }) {
                             />
                         </PieChart>
                     ) : chartType === "line" ? (
-                        <LineChart data={rows}>
+                        <LineChart
+                            key={`line-${chartType}`}
+                            data={rows}
+                        >
                             <CartesianGrid stroke="#22343e" strokeDasharray="3 3" />
                             <XAxis
                                 dataKey="__label"
@@ -209,11 +223,16 @@ function ChartView({ chart }) {
                                     dot={{ r: 3 }}
                                     activeDot={{ r: 5 }}
                                     connectNulls
+                                    isAnimationActive
+                                    {...ANIMATION}
                                 />
                             ))}
                         </LineChart>
                     ) : (
-                        <BarChart data={rows}>
+                        <BarChart
+                            key={`bar-${chartType}`}
+                            data={rows}
+                        >
                             <CartesianGrid stroke="#22343e" strokeDasharray="3 3" />
                             <XAxis
                                 dataKey="__label"
@@ -244,6 +263,8 @@ function ChartView({ chart }) {
                                     name={series.name}
                                     fill={series.color}
                                     radius={[4, 4, 0, 0]}
+                                    isAnimationActive
+                                    {...ANIMATION}
                                 />
                             ))}
                         </BarChart>

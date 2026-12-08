@@ -45,12 +45,108 @@ mermaid.initialize({
     },
 });
 
-function DiagramView({ code, highlightIds }) {
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function matchesNodeId(node, ids) {
+    if (!ids.length) return false;
+
+    const dataId = node.getAttribute("data-id");
+    const elementId = node.id || "";
+
+    return ids.some((nodeId) => {
+        if (!nodeId) return false;
+        if (dataId === nodeId) return true;
+
+        const escaped = nodeId.replace(
+            /[.*+?^${}()|[\]\\]/g,
+            "\\$&"
+        );
+
+        return new RegExp(`(^|-)${escaped}(-\\d+)?$`).test(
+            elementId
+        );
+    });
+}
+
+function restoreMaskedLabels(root) {
+    root.querySelectorAll("[data-practice-mask]").forEach((node) => {
+        node.remove();
+    });
+
+    root.querySelectorAll("[data-practice-masked-label]").forEach(
+        (node) => {
+            node.removeAttribute("data-practice-masked-label");
+            node.removeAttribute("aria-hidden");
+        }
+    );
+}
+
+function maskNodeLabel(node) {
+    // Mermaid can render labels as SVG <text> or as an HTML span inside a
+    // foreignObject. Only SVG text has getBBox(), so prefer it when present.
+    const label = [...node.querySelectorAll(".nodeLabel, text")].find(
+        (candidate) => typeof candidate.getBBox === "function"
+    );
+
+    if (!label) return;
+
+    let box;
+
+    try {
+        box = label.getBBox();
+    } catch {
+        return;
+    }
+
+    if (!box || box.width === 0 || box.height === 0) return;
+
+    const parent = label.parentNode || node;
+    const padding = Math.max(6, box.height * 0.22);
+    const overlay = document.createElementNS(SVG_NS, "g");
+
+    overlay.setAttribute("data-practice-mask", "true");
+    overlay.setAttribute("pointer-events", "none");
+
+    const rect = document.createElementNS(SVG_NS, "rect");
+
+    rect.setAttribute("x", box.x - padding);
+    rect.setAttribute("y", box.y - padding);
+    rect.setAttribute("width", box.width + padding * 2);
+    rect.setAttribute("height", box.height + padding * 2);
+    rect.setAttribute("rx", "6");
+    rect.setAttribute("fill", "#0e1922");
+    rect.setAttribute("stroke", "#c9f27a");
+    rect.setAttribute("stroke-width", "1.5");
+    rect.setAttribute("stroke-dasharray", "5 4");
+
+    const question = document.createElementNS(SVG_NS, "text");
+
+    question.setAttribute("x", box.x + box.width / 2);
+    question.setAttribute("y", box.y + box.height / 2);
+    question.setAttribute("fill", "#c9f27a");
+    question.setAttribute("font-size", String(Math.max(14, box.height)));
+    question.setAttribute("font-weight", "700");
+    question.setAttribute("text-anchor", "middle");
+    question.setAttribute("dominant-baseline", "central");
+    question.textContent = "?";
+
+    overlay.appendChild(rect);
+    overlay.appendChild(question);
+    parent.appendChild(overlay);
+
+    label.setAttribute("data-practice-masked-label", "true");
+    label.setAttribute("aria-hidden", "true");
+}
+
+function DiagramView({ code, highlightIds, maskedNodeIds }) {
     const [svg, setSvg] = useState("");
     const [error, setError] = useState("");
     const containerRef = useRef(null);
     const highlightKey = Array.isArray(highlightIds)
         ? highlightIds.join("|")
+        : "";
+    const maskedKey = Array.isArray(maskedNodeIds)
+        ? maskedNodeIds.join("|")
         : "";
     const isWideDiagram = /^\s*(timeline|gantt)\b/m.test(code);
 
@@ -116,28 +212,35 @@ function DiagramView({ code, highlightIds }) {
 
         if (!root) return;
 
-        const activeIds = highlightKey ? highlightKey.split("|") : [];
-        const activeSet = new Set(activeIds);
+        const activeIds = highlightKey
+            ? highlightKey.split("|").filter(Boolean)
+            : [];
 
         root.querySelectorAll("g.node").forEach((node) => {
-            const dataId = node.getAttribute("data-id");
-            const elementId = node.id || "";
-            const isActive =
-                (dataId && activeSet.has(dataId)) ||
-                activeIds.some((nodeId) => {
-                    const escaped = nodeId.replace(
-                        /[.*+?^${}()|[\]\\]/g,
-                        "\\$&"
-                    );
-
-                    return new RegExp(
-                        `(^|-)${escaped}(-\\d+)?$`
-                    ).test(elementId);
-                });
-
-            node.classList.toggle("is-highlighted", Boolean(isActive));
+            node.classList.toggle(
+                "is-highlighted",
+                matchesNodeId(node, activeIds)
+            );
         });
     }, [svg, highlightKey]);
+
+    useEffect(() => {
+        const root = containerRef.current;
+
+        if (!root) return;
+
+        restoreMaskedLabels(root);
+
+        const ids = maskedKey ? maskedKey.split("|").filter(Boolean) : [];
+
+        if (!ids.length) return;
+
+        root.querySelectorAll("g.node").forEach((node) => {
+            if (matchesNodeId(node, ids)) {
+                maskNodeLabel(node);
+            }
+        });
+    }, [svg, maskedKey]);
 
     if (error) {
         return (
@@ -163,7 +266,7 @@ function DiagramView({ code, highlightIds }) {
     return (
         <div
             ref={containerRef}
-            className={`mermaid-output flex w-full overflow-x-auto ${
+            className={`mermaid-output mermaid-animate flex w-full overflow-x-auto ${
                 isWideDiagram ? "mermaid-wide" : "justify-center"
             }`}
             dangerouslySetInnerHTML={{ __html: svg }}

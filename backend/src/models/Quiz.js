@@ -49,6 +49,21 @@ const quizSchema = new mongoose.Schema({
         type: [quizQuestionSchema],
         required: true,
     },
+    // A review quiz is generated from a missed attempt. Keeping the link here
+    // makes the review reusable instead of spending model tokens on every open.
+    reviewOfAttemptId: {
+        type: String,
+        default: null,
+        index: true,
+    },
+    reviewVisual: {
+        type: mongoose.Schema.Types.Mixed,
+        default: null,
+    },
+    baselineScore: {
+        type: Number,
+        default: null,
+    },
     createdAt: {
         type: Date,
         default: Date.now,

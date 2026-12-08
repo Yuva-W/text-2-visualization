@@ -15,6 +15,7 @@ import {
     deleteThread as deleteThreadApi,
     sendMessage as sendMessageApi,
 } from "../services/api.js";
+import { deleteDocumentsByThread } from "../utils/documentStore.js";
 
 const ChatContext = createContext(null);
 
@@ -24,10 +25,35 @@ export function ChatProvider({ children }) {
     const [messages, setMessages] = useState([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
+    const [retryRequest, setRetryRequest] = useState(null);
+    const [practiceRequest, setPracticeRequest] = useState(null);
+    const [quizRequest, setQuizRequest] = useState(null);
 
     const requestId = useRef(0);
     const activeThreadRef = useRef(null);
     const loadingRef = useRef(false);
+    const practiceRequestId = useRef(0);
+    const quizRequestId = useRef(0);
+
+    // Progress can reopen a saved exercise in the chat. The request carries a
+    // monotonic id so asking for the same connection twice still reopens it.
+    const openPractice = useCallback((request) => {
+        practiceRequestId.current += 1;
+        setPracticeRequest({
+            ...request,
+            requestId: practiceRequestId.current,
+        });
+    }, []);
+
+    // The same hand-off lets progress reopen a quiz that was already generated
+    // and stored, instead of paying for a new model call.
+    const openQuiz = useCallback((request) => {
+        quizRequestId.current += 1;
+        setQuizRequest({
+            ...request,
+            requestId: quizRequestId.current,
+        });
+    }, []);
 
     const fetchThreads = useCallback(async () => {
         try {
@@ -53,6 +79,9 @@ export function ChatProvider({ children }) {
         setActiveThreadId(threadId);
         setMessages([]);
         setError("");
+        setRetryRequest(null);
+
+        return threadId;
     }, []);
 
     const setActiveThread = useCallback(async (threadId) => {
@@ -61,6 +90,7 @@ export function ChatProvider({ children }) {
         activeThreadRef.current = threadId;
         setActiveThreadId(threadId);
         setError("");
+        setRetryRequest(null);
 
         const existingThread = threads.find(
             (thread) => thread.threadId === threadId
@@ -81,67 +111,126 @@ export function ChatProvider({ children }) {
         }
     }, [threads]);
 
-    const sendMessage = useCallback(async (content, language = "auto", options = {}) => {
-        const text = content.trim();
+    const runSendMessage = useCallback(
+        async ({ threadId, text, language, options, appendUser }) => {
+            if (!text || loadingRef.current) return undefined;
 
-        if (!text || loadingRef.current) return;
+            const targetThreadId =
+                threadId || activeThreadRef.current || crypto.randomUUID();
+            const currentRequest = ++requestId.current;
 
-        const threadId =
-            activeThreadRef.current || crypto.randomUUID();
+            activeThreadRef.current = targetThreadId;
+            loadingRef.current = true;
 
-        const currentRequest = ++requestId.current;
+            setActiveThreadId(targetThreadId);
+            setError("");
+            setLoading(true);
 
-        activeThreadRef.current = threadId;
-        loadingRef.current = true;
-
-        setActiveThreadId(threadId);
-        setError("");
-        setLoading(true);
-
-        setMessages((prev) => [
-            ...prev,
-            { role: "user", content: text },
-        ]);
-
-        try {
-            const data = await sendMessageApi(
-                threadId,
-                text,
-                language,
-                options
-            );
-
-            if (!data.reply) {
-                throw new Error("The backend returned no AI reply");
-            }
-
-            if (activeThreadRef.current === threadId) {
+            if (appendUser) {
                 setMessages((prev) => [
                     ...prev,
-                    {
-                        role: "assistant",
-                        content: data.reply,
-                        visualization: data.visualization || null,
-                    },
+                    { role: "user", content: text },
                 ]);
             }
 
-            await fetchThreads();
-        } catch (err) {
-            if (activeThreadRef.current === threadId) {
-                setError(err.message || "Failed to send message");
-            }
-        } finally {
-            loadingRef.current = false;
-            setLoading(false);
-        }
+            try {
+                const data = await sendMessageApi(
+                    targetThreadId,
+                    text,
+                    language,
+                    options
+                );
 
-        return currentRequest;
-    }, [fetchThreads]);
+                if (!data.reply) {
+                    throw new Error("The backend returned no AI reply");
+                }
+
+                if (activeThreadRef.current === targetThreadId) {
+                    setMessages((prev) => [
+                        ...prev,
+                        {
+                            role: "assistant",
+                            content: data.reply,
+                            visualization: data.visualization || null,
+                            sources: data.sources || options.sources || [],
+                        },
+                    ]);
+                }
+
+                setRetryRequest(null);
+                await fetchThreads();
+            } catch (err) {
+                if (activeThreadRef.current === targetThreadId) {
+                    const retryHint = err.retryAfter
+                        ? ` Try again in about ${err.retryAfter}s.`
+                        : "";
+
+                    setError(
+                        `${err.message || "Failed to send message"}${retryHint}`
+                    );
+
+                    // Keep the failed turn so the error banner can retry it
+                    // without making the student type the prompt again. Stale
+                    // prompts and invalid requests are not retryable.
+                    if (
+                        !err.status ||
+                        err.status === 429 ||
+                        err.status >= 500
+                    ) {
+                        setRetryRequest({
+                            threadId: targetThreadId,
+                            text,
+                            language,
+                            options,
+                        });
+                    } else {
+                        setRetryRequest(null);
+                    }
+                }
+            } finally {
+                loadingRef.current = false;
+                setLoading(false);
+            }
+
+            return currentRequest;
+        },
+        [fetchThreads]
+    );
+
+    const sendMessage = useCallback(
+        (content, language = "auto", options = {}) => {
+            const text = content.trim();
+
+            if (!text) return undefined;
+
+            setRetryRequest(null);
+
+            return runSendMessage({
+                text,
+                language,
+                options,
+                appendUser: true,
+            });
+        },
+        [runSendMessage]
+    );
+
+    const retryLastMessage = useCallback(() => {
+        if (!retryRequest || loadingRef.current) return undefined;
+
+        // The optimistic user message is already in the transcript and the
+        // backend kept it, so the retry must not append it twice.
+        return runSendMessage({
+            ...retryRequest,
+            options: { ...retryRequest.options, retry: true },
+            appendUser: false,
+        });
+    }, [retryRequest, runSendMessage]);
 
     const deleteThread = useCallback(async (threadId) => {
         try {
             await deleteThreadApi(threadId);
+            await deleteDocumentsByThread(threadId).catch(() => {});
 
             setThreads((prev) =>
                 prev.filter((thread) => thread.threadId !== threadId)
@@ -154,6 +243,7 @@ export function ChatProvider({ children }) {
                 setActiveThreadId(null);
                 setMessages([]);
                 setError("");
+                setRetryRequest(null);
             }
         } catch (err) {
             setError(err.message || "Failed to delete conversation");
@@ -166,11 +256,17 @@ export function ChatProvider({ children }) {
         messages,
         loading,
         error,
+        canRetry: Boolean(retryRequest),
         fetchThreads,
         createThread,
         setActiveThread,
         sendMessage,
+        retryLastMessage,
         deleteThread,
+        practiceRequest,
+        openPractice,
+        quizRequest,
+        openQuiz,
     };
 
     return (
@@ -218,7 +314,20 @@ export function useActiveThread() {
 }
 
 export function useChat() {
-    const { sendMessage, loading, error } = useChatContext();
+    const { sendMessage, retryLastMessage, canRetry, loading, error } =
+        useChatContext();
 
-    return { sendMessage, loading, error };
+    return { sendMessage, retryLastMessage, canRetry, loading, error };
+}
+
+export function usePracticeNavigation() {
+    const { practiceRequest, openPractice } = useChatContext();
+
+    return { practiceRequest, openPractice };
+}
+
+export function useQuizNavigation() {
+    const { quizRequest, openQuiz } = useChatContext();
+
+    return { quizRequest, openQuiz };
 }

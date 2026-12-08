@@ -1,18 +1,17 @@
-import { OpenAI } from "openai";
 import {
     formatValidationError,
     visualizationSchema,
 } from "../schemas/visualization.js";
 import { quizSchema } from "../schemas/quiz.js";
-
-const client = new OpenAI({
-    apiKey: process.env.GROQ_API_KEY,
-    baseURL: "https://api.groq.com/openai/v1",
-    // Do not let a stalled upstream request hang the HTTP request forever.
-    // Retries are handled below so validation errors can be repaired.
-    timeout: 90000,
-    maxRetries: 0,
-});
+import {
+    coolDownProvider,
+    getProviders,
+    isProviderCoolingDown,
+    isRateLimitError,
+    isResponseFormatError,
+    isServerError,
+    retryDelayFor,
+} from "./llm/providers.js";
 
 const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
 const MAX_ATTEMPTS = 2;
@@ -425,22 +424,117 @@ function extractJson(raw) {
     }
 }
 
-async function requestCompletion(messages, useJsonMode) {
-    const completion = await client.chat.completions.create({
-        model: MODEL,
+let lastModelInfo = null;
+
+function createCompletion(provider, messages, useJsonMode) {
+    return provider.client.chat.completions.create({
+        model: provider.model,
         messages,
         temperature: 0.2,
         max_tokens: MAX_OUTPUT_TOKENS,
         ...(useJsonMode ? { response_format: { type: "json_object" } } : {}),
     });
+}
 
-    const raw = completion.choices?.[0]?.message?.content;
+function readCompletionText(completion) {
+    const raw = completion?.choices?.[0]?.message?.content;
 
     if (!raw) {
         throw new Error("The model returned an empty response");
     }
 
     return raw;
+}
+
+async function requestCompletion(messages, useJsonMode) {
+    const providers = getProviders();
+
+    if (!providers.length) {
+        const error = new Error(
+            "No LLM provider is configured. Add GROQ_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY to the backend environment."
+        );
+        error.status = 503;
+        throw error;
+    }
+
+    const failures = [];
+
+    for (const provider of providers) {
+        if (isProviderCoolingDown(provider.id)) {
+            failures.push({
+                provider,
+                error: new Error(`${provider.label} is cooling down after a rate limit`),
+                coolingDown: true,
+            });
+            continue;
+        }
+
+        try {
+            let completion;
+
+            try {
+                completion = await createCompletion(
+                    provider,
+                    messages,
+                    useJsonMode
+                );
+            } catch (error) {
+                // Some OpenAI-compatible providers reject response_format.
+                // Retry the same provider without JSON mode before moving on.
+                if (useJsonMode && isResponseFormatError(error)) {
+                    completion = await createCompletion(
+                        provider,
+                        messages,
+                        false
+                    );
+                } else {
+                    throw error;
+                }
+            }
+
+            const raw = readCompletionText(completion);
+
+            lastModelInfo = {
+                provider: provider.id,
+                providerLabel: provider.label,
+                model: provider.model,
+            };
+
+            return raw;
+        } catch (error) {
+            failures.push({ provider, error });
+
+            if (isRateLimitError(error) || isServerError(error)) {
+                coolDownProvider(provider.id, retryDelayFor(error));
+            }
+        }
+    }
+
+    const retryDelays = failures
+        .filter((failure) => !failure.coolingDown)
+        .map((failure) => retryDelayFor(failure.error));
+    const retryAfterSeconds = retryDelays.length
+        ? Math.max(1, Math.ceil(Math.min(...retryDelays) / 1000))
+        : failures.some((failure) => failure.coolingDown)
+          ? 60
+          : null;
+    const allRateLimited = failures.every(
+        (failure) => failure.coolingDown || isRateLimitError(failure.error)
+    );
+    const error = new Error(
+        allRateLimited
+            ? "All configured models are rate-limited right now. Please retry shortly."
+            : "No configured model could complete the request."
+    );
+
+    error.status = allRateLimited ? 429 : 502;
+    error.cause = failures.at(-1)?.error;
+    error.retryAfter = retryAfterSeconds;
+    error.failures = failures.map((failure) => ({
+        provider: failure.provider.id,
+        message: failure.error?.message || "unknown error",
+    }));
+    throw error;
 }
 
 function buildQuizSystemPrompt(language = "auto") {
@@ -502,12 +596,53 @@ function truncateText(value, maxLength) {
     return `${text.slice(0, maxLength)}\n...[truncated]`;
 }
 
+function normalizeQuestionPrompt(value) {
+    return String(value || "")
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
 async function generateQuiz({
     explanation,
     sourceQuestion = "",
     language = "auto",
     count = 3,
+    previousQuestions = [],
 }) {
+    const previousPrompts = [
+        ...new Set(
+            (Array.isArray(previousQuestions) ? previousQuestions : [])
+                .map((question) =>
+                    normalizeQuestionPrompt(
+                        typeof question === "string"
+                            ? question
+                            : question?.prompt
+                    )
+                )
+                .filter(Boolean)
+        ),
+    ].slice(0, 10);
+    const previousConcepts = (
+        Array.isArray(previousQuestions) ? previousQuestions : []
+    )
+        .map((question) =>
+            typeof question === "string"
+                ? ""
+                : normalizeQuestionPrompt(question?.concept)
+        );
+    const freshQuestionRule = previousPrompts.length
+        ? `\nDo not repeat or lightly reword these earlier questions:\n${previousPrompts
+              .map((prompt) => `- ${truncateText(prompt, 240)}`)
+              .join(
+                  "\n"
+              )}\nAsk fresh questions that test the same concepts from a different angle.${
+              previousConcepts.every(Boolean)
+                  ? ` Keep one question per concept, in this exact order: ${previousConcepts.join(", ")}.`
+                  : ""
+          }`
+        : "";
+
     const messages = [
         {
             role: "system",
@@ -521,7 +656,7 @@ ${truncateText(sourceQuestion, 8000) || "(not provided)"}
 Explanation to quiz:
 ${truncateText(explanation, 14000)}
 
-Create exactly ${count} multiple-choice questions from this explanation. Use exactly 4 options per question and return only the JSON object.`,
+Create exactly ${count} multiple-choice questions from this explanation. Use exactly 4 options per question and return only the JSON object.${freshQuestionRule}`,
         },
     ];
 
@@ -551,6 +686,33 @@ Create exactly ${count} multiple-choice questions from this explanation. Use exa
             if (quiz.questions.length !== count) {
                 throw new Error(
                     `expected ${count} quiz questions, received ${quiz.questions.length}`
+                );
+            }
+
+            if (
+                previousPrompts.length &&
+                quiz.questions.some((question) =>
+                    previousPrompts.includes(
+                        normalizeQuestionPrompt(question.prompt)
+                    )
+                )
+            ) {
+                throw new Error(
+                    "the quiz repeated an earlier question; ask fresh questions about the same concepts"
+                );
+            }
+
+            if (
+                previousConcepts.every(Boolean) &&
+                previousConcepts.length === quiz.questions.length &&
+                quiz.questions.some(
+                    (question, index) =>
+                        normalizeQuestionPrompt(question.concept) !==
+                        previousConcepts[index]
+                )
+            ) {
+                throw new Error(
+                    "the follow-up quiz must cover the same concepts in the same order as the original"
                 );
             }
 
@@ -667,7 +829,11 @@ async function getResponse(history, options = {}, allowTextFallback = true) {
 }
 
 export function getModelName() {
-    return MODEL;
+    return lastModelInfo?.model || MODEL;
+}
+
+export function getModelInfo() {
+    return lastModelInfo;
 }
 
 export { generateQuiz };

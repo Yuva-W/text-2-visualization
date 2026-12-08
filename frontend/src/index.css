@@ -231,6 +231,41 @@ select option {
     height: auto;
 }
 
+@keyframes diagram-node-in {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+@keyframes diagram-edge-in {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+/* Diagrams arrive as a whole SVG string, so CSS runs the entrance whenever a
+   new diagram is mounted. Kept to opacity so Mermaid's own layout transforms
+   are never overridden. */
+.mermaid-animate .node {
+    animation: diagram-node-in 340ms ease-out both;
+}
+
+.mermaid-animate .edgePath path,
+.mermaid-animate .flowchart-link,
+.mermaid-animate .relation {
+    animation: diagram-edge-in 420ms ease-out 120ms both;
+}
+
+.mermaid-animate .edgeLabel {
+    animation: diagram-node-in 300ms ease-out 220ms both;
+}
+
 .mermaid-output.mermaid-wide svg {
     max-width: none;
     height: auto;
@@ -282,7 +317,12 @@ select option {
     .capability-line,
     .capability-swap,
     .jump-button,
-    .drop-overlay {
+    .drop-overlay,
+    .mermaid-animate .node,
+    .mermaid-animate .edgePath path,
+    .mermaid-animate .flowchart-link,
+    .mermaid-animate .relation,
+    .mermaid-animate .edgeLabel {
         animation: none !important;
     }
 

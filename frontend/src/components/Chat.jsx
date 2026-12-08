@@ -1,29 +1,38 @@
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
     useActiveThread,
     useChat,
+    usePracticeNavigation,
+    useQuizNavigation,
     useThreads,
 } from "../context/ChatContext.jsx";
 import MarkdownMessage from "./MarkdownMessage.jsx";
 import CapabilityDeck from "./CapabilityDeck.jsx";
 import MessageActions from "./MessageActions.jsx";
+import PracticePanel from "./PracticePanel.jsx";
 import QuizCard from "./QuizCard.jsx";
 import TraceStudioPanel from "./TraceStudioPanel.jsx";
 import VisualizationPanel from "./VisualizationPanel.jsx";
 import {
     generateQuiz as generateQuizApi,
+    getQuiz as getQuizApi,
     submitQuiz as submitQuizApi,
 } from "../services/api.js";
 import { getSessionId } from "../utils/session.js";
 import { cancelTrace } from "../utils/pythonTrace.js";
 import { MAX_MESSAGE_LENGTH } from "../utils/limits.js";
+import { extractPdfPages, validatePdfFile } from "../utils/pdfText.js";
 import {
-    extractPdfText,
-    mergePdfText,
-    PDF_MIN_IMPORT_CHARS,
-    validatePdfFile,
-} from "../utils/pdfText.js";
+    deleteDocument,
+    getDocumentsByThread,
+    saveDocument,
+} from "../utils/documentStore.js";
+import {
+    chunkPages,
+    mergeDocumentChunks,
+    selectDocumentContext,
+} from "../utils/retrieval.js";
 
 const LANGUAGE_OPTIONS = [
     { value: "auto", label: "Auto" },
@@ -76,10 +85,51 @@ const STARTERS = [
     },
 ];
 
+function findPreviousUserMessage(messages) {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+        if (messages[index]?.role === "user") {
+            return messages[index].content || "";
+        }
+    }
+
+    return "";
+}
+
+function RetryButton({ onClick, disabled }) {
+    return (
+        <button
+            type="button"
+            onClick={onClick}
+            disabled={disabled}
+            title="Send the previous prompt again"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-red-300/30 bg-red-500/10 px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.12em] text-red-100 transition hover:border-red-200/60 hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+            <svg
+                className="h-3 w-3"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+            >
+                <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+                />
+            </svg>
+            Retry
+        </button>
+    );
+}
+
 function Chat() {
-    const { messages, activeThreadId } = useActiveThread();
-    const { threads } = useThreads();
-    const { sendMessage, loading, error } = useChat();
+    const { messages, activeThreadId, switchThread } = useActiveThread();
+    const { threads, createThread } = useThreads();
+    const { sendMessage, retryLastMessage, canRetry, loading, error } =
+        useChat();
+    const { practiceRequest } = usePracticeNavigation();
+    const { quizRequest } = useQuizNavigation();
     const activeThread = threads.find(
         (thread) => thread.threadId === activeThreadId
     );
@@ -89,8 +139,11 @@ function Chat() {
     const [outputType, setOutputType] = useState("auto");
     const [diagramType, setDiagramType] = useState("auto");
     const [quiz, setQuiz] = useState(null);
+    const [practice, setPractice] = useState(null);
     const [traceState, setTraceState] = useState(null);
     const [pdfStatus, setPdfStatus] = useState(null);
+    const [documents, setDocuments] = useState([]);
+    const [composerExpanded, setComposerExpanded] = useState(false);
     const [showJumpButton, setShowJumpButton] = useState(false);
     const [isDraggingPdf, setIsDraggingPdf] = useState(false);
     const messagesEndRef = useRef(null);
@@ -99,23 +152,205 @@ function Chat() {
     const inputRef = useRef(null);
     const pdfInputRef = useRef(null);
     const pdfRequestRef = useRef(0);
+    const pdfTargetThreadRef = useRef(null);
     const dragDepthRef = useRef(0);
     const stickToBottomRef = useRef(true);
+    const handledPracticeRequestRef = useRef(null);
+    const handledQuizRequestRef = useRef(null);
+    const quizRequestRef = useRef(null);
     const hasMessages = messages.length > 0;
     const isImportingPdf = pdfStatus?.status === "reading";
+    const practiceScrollIndex = practice?.messageIndex ?? null;
+    const practiceScrollExercise = practice?.exerciseId ?? null;
+    const quizScrollIndex = quiz?.messageIndex ?? null;
+    const quizScrollId = quiz?.data?.quizId ?? null;
 
     useEffect(() => {
         // A quiz, trace, and PDF status belong to the explanation in the
-        // current thread.
+        // current thread. Attaching the first document creates its thread,
+        // which also changes activeThreadId; that transition must not cancel
+        // the extraction that is still running for it.
+        const isAttachThreadChange =
+            pdfTargetThreadRef.current !== null &&
+            pdfTargetThreadRef.current === activeThreadId;
+
         cancelTrace();
-        pdfRequestRef.current += 1;
+
+        if (!isAttachThreadChange) {
+            pdfRequestRef.current += 1;
+            pdfTargetThreadRef.current = null;
+            setPdfStatus(null);
+        }
+
         dragDepthRef.current = 0;
-        setQuiz(null);
+
+        // A quiz opened from progress is attached to a specific thread. Keep
+        // it alive while that thread is becoming active; any other switch
+        // closes the quiz as usual. The hand-off is consumed here so a later
+        // navigation cannot preserve an unrelated quiz.
+        const presetQuiz = quizRequestRef.current;
+
+        if (!presetQuiz || presetQuiz.threadId !== activeThreadId) {
+            setQuiz(null);
+        }
+
+        quizRequestRef.current = null;
+
         setTraceState(null);
-        setPdfStatus(null);
         setShowJumpButton(false);
         setIsDraggingPdf(false);
     }, [activeThreadId]);
+
+    useEffect(() => {
+        let cancelled = false;
+
+        if (!activeThreadId) {
+            setDocuments([]);
+            return undefined;
+        }
+
+        getDocumentsByThread(activeThreadId)
+            .then((records) => {
+                if (cancelled) return;
+
+                setDocuments((current) => {
+                    // A document that finished indexing after this query
+                    // started must not be dropped by its empty result.
+                    const known = new Set(
+                        records.map((record) => record.documentId)
+                    );
+                    const pending = current.filter(
+                        (record) =>
+                            record.threadId === activeThreadId &&
+                            !known.has(record.documentId)
+                    );
+
+                    return [...records, ...pending].sort(
+                        (left, right) =>
+                            (left.createdAt || 0) - (right.createdAt || 0)
+                    );
+                });
+            })
+            .catch(() => {
+                if (!cancelled) setDocuments([]);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [activeThreadId]);
+
+    useEffect(() => {
+        if (!practiceRequest) return;
+        if (
+            handledPracticeRequestRef.current ===
+            practiceRequest.requestId
+        ) {
+            return;
+        }
+
+        handledPracticeRequestRef.current = practiceRequest.requestId;
+
+        const threadId = practiceRequest.threadId || activeThreadId;
+
+        if (threadId && threadId !== activeThreadId) {
+            switchThread(threadId);
+        }
+
+        setPractice({
+            threadId,
+            messageIndex: practiceRequest.messageIndex,
+            exerciseId: practiceRequest.exerciseId || null,
+            focus: null,
+        });
+    }, [practiceRequest, activeThreadId, switchThread]);
+
+    useEffect(() => {
+        // Closing practice when the student switches threads keeps the
+        // diagram masking tied to the message that owns it.
+        setPractice((current) =>
+            current && current.threadId === activeThreadId ? current : null
+        );
+    }, [activeThreadId]);
+
+    useEffect(() => {
+        if (practiceScrollIndex === null) return undefined;
+
+        const frame = requestAnimationFrame(() => {
+            document
+                .getElementById(`message-${practiceScrollIndex}`)
+                ?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+
+        return () => cancelAnimationFrame(frame);
+    }, [practiceScrollIndex, practiceScrollExercise, messages.length]);
+
+    useEffect(() => {
+        if (!quizRequest) return;
+
+        if (handledQuizRequestRef.current === quizRequest.requestId) {
+            return;
+        }
+
+        handledQuizRequestRef.current = quizRequest.requestId;
+
+        const threadId = quizRequest.threadId || activeThreadId;
+
+        quizRequestRef.current = { ...quizRequest, threadId };
+
+        if (threadId && threadId !== activeThreadId) {
+            switchThread(threadId);
+        }
+
+        setQuiz({
+            status: "loading",
+            threadId,
+            messageIndex: quizRequest.messageIndex ?? null,
+            data: null,
+            result: null,
+            error: "",
+            round: 0,
+        });
+
+        getQuizApi(quizRequest.quizId, getSessionId())
+            .then((data) => {
+                setQuiz((current) =>
+                    current && current.threadId === threadId
+                        ? {
+                              ...current,
+                              status: "ready",
+                              data: data.quiz,
+                              error: "",
+                          }
+                        : current
+                );
+            })
+            .catch((err) => {
+                setQuiz((current) =>
+                    current && current.threadId === threadId
+                        ? {
+                              ...current,
+                              status: "error",
+                              error:
+                                  err.message ||
+                                  "The quiz could not be loaded.",
+                          }
+                        : current
+                );
+            });
+    }, [quizRequest, activeThreadId, switchThread]);
+
+    useEffect(() => {
+        if (quizScrollIndex === null) return undefined;
+
+        const frame = requestAnimationFrame(() => {
+            document
+                .getElementById(`message-${quizScrollIndex}`)
+                ?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+
+        return () => cancelAnimationFrame(frame);
+    }, [quizScrollIndex, quizScrollId, messages.length]);
 
     useEffect(() => {
         stickToBottomRef.current = true;
@@ -190,8 +425,11 @@ function Chat() {
         if (!element) return;
 
         element.style.height = "auto";
-        element.style.height = `${Math.min(element.scrollHeight, 192)}px`;
-    }, [message]);
+        element.style.height = `${Math.min(
+            element.scrollHeight,
+            composerExpanded ? 480 : 192
+        )}px`;
+    }, [message, composerExpanded]);
 
     useEffect(() => {
         const handleShortcut = (event) => {
@@ -245,7 +483,7 @@ function Chat() {
         inputRef.current?.focus();
     };
 
-    const importPdfFile = async (file) => {
+    const attachPdfFile = async (file) => {
         if (!file || loading || isImportingPdf) return;
 
         try {
@@ -261,22 +499,11 @@ function Chat() {
             return;
         }
 
-        const draft = message.trimEnd();
-        const separator = draft ? "\n\n" : "";
-        const available =
-            MAX_MESSAGE_LENGTH - draft.length - separator.length;
-
-        if (available < PDF_MIN_IMPORT_CHARS) {
-            setPdfStatus({
-                status: "error",
-                fileName: file.name,
-                message:
-                    "There is not enough room in the message for this PDF. Clear some text and try again.",
-            });
-            return;
-        }
-
+        const threadId = activeThreadId || createThread();
         const token = ++pdfRequestRef.current;
+
+        pdfTargetThreadRef.current = threadId;
+
         setPdfStatus({
             status: "reading",
             fileName: file.name,
@@ -285,8 +512,7 @@ function Chat() {
         });
 
         try {
-            const result = await extractPdfText(file, {
-                maxChars: available,
+            const result = await extractPdfPages(file, {
                 onProgress: (progress) => {
                     if (pdfRequestRef.current !== token) return;
 
@@ -300,22 +526,58 @@ function Chat() {
 
             if (pdfRequestRef.current !== token) return;
 
-            const merged = mergePdfText(message, result.text);
-            setMessage(merged.text);
+            const chunks = chunkPages(result.pages);
+
+            if (!chunks.length) {
+                throw new Error(
+                    "No searchable text could be indexed from this PDF."
+                );
+            }
+
+            const record = {
+                documentId: crypto.randomUUID(),
+                threadId,
+                fileName: file.name,
+                pageCount: result.pageCount,
+                pagesRead: result.pagesRead,
+                chars: result.chars,
+                createdAt: Date.now(),
+                pages: result.pages,
+                chunks,
+            };
+
+            await saveDocument(record);
+
+            if (pdfRequestRef.current !== token) return;
+
+            if (pdfTargetThreadRef.current === threadId) {
+                pdfTargetThreadRef.current = null;
+            }
+
+            setDocuments((current) => [
+                ...current.filter(
+                    (document) => document.documentId !== record.documentId
+                ),
+                record,
+            ]);
             setPdfStatus({
                 status: "success",
                 fileName: file.name,
                 pagesRead: result.pagesRead,
                 pageCount: result.pageCount,
                 chars: result.chars,
-                truncated: result.truncated || merged.clipped,
-                charLimitHit: result.charLimitHit || merged.clipped,
+                chunks: chunks.length,
+                truncated: result.truncated,
                 pageLimitHit: result.pageLimitHit,
             });
 
             requestAnimationFrame(() => inputRef.current?.focus());
         } catch (pdfError) {
             if (pdfRequestRef.current !== token) return;
+
+            if (pdfTargetThreadRef.current === threadId) {
+                pdfTargetThreadRef.current = null;
+            }
 
             setPdfStatus({
                 status: "error",
@@ -331,7 +593,16 @@ function Chat() {
         const file = event.target.files?.[0];
         event.target.value = "";
 
-        if (file) await importPdfFile(file);
+        if (file) await attachPdfFile(file);
+    };
+
+    const removeDocument = async (documentId) => {
+        await deleteDocument(documentId).catch(() => {});
+        setDocuments((current) =>
+            current.filter(
+                (document) => document.documentId !== documentId
+            )
+        );
     };
 
     const isFileDrag = (event) =>
@@ -371,15 +642,33 @@ function Chat() {
 
         const file = event.dataTransfer.files?.[0];
 
-        if (file) await importPdfFile(file);
+        if (file) await attachPdfFile(file);
     };
 
     const handleSubmit = async (e) => {
         e.preventDefault();
 
-        const content = message.trim();
+        const hasDocuments = documents.length > 0;
+        const content =
+            message.trim() ||
+            (hasDocuments ? "Summarize the attached document." : "");
 
         if (!content || loading || isImportingPdf) return;
+
+        let context = "";
+        let sources = [];
+
+        if (hasDocuments) {
+            const chunks = mergeDocumentChunks(documents);
+            const selection = selectDocumentContext({
+                chunks,
+                query: content,
+                previousQuery: findPreviousUserMessage(messages),
+            });
+
+            context = selection.context;
+            sources = selection.sources;
+        }
 
         setMessage("");
         setPdfStatus(null);
@@ -387,6 +676,8 @@ function Chat() {
             visualType: outputType,
             diagramType:
                 outputType === "diagram" ? diagramType : "auto",
+            context,
+            sources,
         });
     };
 
@@ -405,9 +696,10 @@ function Chat() {
         if (!prompt || loading) return;
 
         const actionLanguage =
-            language !== "auto"
+            options.language ||
+            (language !== "auto"
                 ? language
-                : visualization?.language || "auto";
+                : visualization?.language || "auto");
 
         sendMessage(prompt, actionLanguage, options);
     };
@@ -566,6 +858,21 @@ function Chat() {
         }
     };
 
+    const handleQuizReviewBegin = (followUpQuiz) => {
+        setQuiz((current) =>
+            current
+                ? {
+                      ...current,
+                      status: "ready",
+                      data: followUpQuiz,
+                      result: null,
+                      error: "",
+                      round: (current.round || 0) + 1,
+                  }
+                : current
+        );
+    };
+
     const handleQuizRetake = () => {
         setQuiz((current) =>
             current
@@ -588,6 +895,33 @@ function Chat() {
     const handleQuizClose = () => {
         setQuiz(null);
     };
+
+    const handlePractise = useCallback(
+        (messageIndex) => {
+            setPractice((current) =>
+                current?.messageIndex === messageIndex &&
+                current?.threadId === activeThreadId
+                    ? null
+                    : {
+                          threadId: activeThreadId,
+                          messageIndex,
+                          exerciseId: null,
+                          focus: null,
+                      }
+            );
+        },
+        [activeThreadId]
+    );
+
+    const handlePracticeFocusChange = useCallback((focus) => {
+        setPractice((current) =>
+            current ? { ...current, focus } : current
+        );
+    }, []);
+
+    const handlePracticeClose = useCallback(() => {
+        setPractice(null);
+    }, []);
 
     return (
         <div
@@ -669,9 +1003,20 @@ function Chat() {
                             </p>
 
                             {error && (
-                                <p className="mt-6 max-w-xl rounded-xl border border-red-400/25 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-                                    {error}
-                                </p>
+                                <div
+                                    role="alert"
+                                    className="mt-6 flex max-w-xl flex-wrap items-center justify-between gap-3 rounded-xl border border-red-400/25 bg-red-500/10 px-4 py-3 text-sm text-red-200"
+                                >
+                                    <p className="min-w-0 flex-1">
+                                        {error}
+                                    </p>
+                                    {canRetry && (
+                                        <RetryButton
+                                            onClick={retryLastMessage}
+                                            disabled={loading}
+                                        />
+                                    )}
+                                </div>
                             )}
                         </div>
                     </div>
@@ -687,6 +1032,9 @@ function Chat() {
                             const hasTrace =
                                 msg.role === "assistant" &&
                                 traceState?.messageIndex === index;
+                            const hasPractice =
+                                msg.role === "assistant" &&
+                                practice?.messageIndex === index;
                             const visualLabel =
                                 msg.role === "assistant" &&
                                 msg.visualization &&
@@ -699,6 +1047,7 @@ function Chat() {
                             return (
                                 <div
                                     key={`${msg.role}-${index}`}
+                                    id={`message-${index}`}
                                     className={`message-enter ${
                                         msg.role === "user"
                                             ? "flex justify-end"
@@ -761,7 +1110,42 @@ function Chat() {
                                                     visualization={
                                                         msg.visualization
                                                     }
+                                                    maskedNodeIds={
+                                                        hasPractice
+                                                            ? practice.focus
+                                                                  ?.maskedNodeIds
+                                                            : undefined
+                                                    }
+                                                    highlightIds={
+                                                        hasPractice
+                                                            ? practice.focus
+                                                                  ?.highlightIds
+                                                            : undefined
+                                                    }
+                                                    practiceActive={
+                                                        hasPractice
+                                                    }
+                                                    onPractise={() =>
+                                                        handlePractise(index)
+                                                    }
                                                 />
+                                                {hasPractice && (
+                                                    <PracticePanel
+                                                        threadId={
+                                                            activeThreadId
+                                                        }
+                                                        messageIndex={index}
+                                                        exerciseId={
+                                                            practice.exerciseId
+                                                        }
+                                                        onFocusChange={
+                                                            handlePracticeFocusChange
+                                                        }
+                                                        onClose={
+                                                            handlePracticeClose
+                                                        }
+                                                    />
+                                                )}
                                                 {hasTrace && (
                                                     <TraceStudioPanel
                                                         key={traceState.id}
@@ -776,6 +1160,38 @@ function Chat() {
                                                         }
                                                     />
                                                 )}
+                                                {msg.sources?.length > 0 && (
+                                                    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                                                        <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-faint">
+                                                            Sources
+                                                        </span>
+                                                        {msg.sources.map(
+                                                            (source, sourceIndex) => (
+                                                                <span
+                                                                    key={`${source.documentId}-${source.page}-${sourceIndex}`}
+                                                                    title={`${
+                                                                        source.fileName ||
+                                                                        "Document"
+                                                                    } · p. ${
+                                                                        source.page
+                                                                    } — ${
+                                                                        source.snippet
+                                                                    }`}
+                                                                    className="max-w-[16rem] truncate rounded-md border border-line bg-ink-800 px-2 py-0.5 font-mono text-[9px] text-mist"
+                                                                >
+                                                                    {source.fileName
+                                                                        ? `${source.fileName} · `
+                                                                        : ""}
+                                                                    p.{" "}
+                                                                    {
+                                                                        source.page
+                                                                    }
+                                                                </span>
+                                                            )
+                                                        )}
+                                                    </div>
+                                                )}
+
                                                 <MessageActions
                                                     visualization={
                                                         msg.visualization
@@ -814,6 +1230,9 @@ function Chat() {
                                                         onNewQuiz={
                                                             handleQuizNew
                                                         }
+                                                        onBeginReview={
+                                                            handleQuizReviewBegin
+                                                        }
                                                         onClose={
                                                             handleQuizClose
                                                         }
@@ -848,8 +1267,17 @@ function Chat() {
                         )}
 
                         {error && (
-                            <div className="rounded-xl border border-red-400/25 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-                                {error}
+                            <div
+                                role="alert"
+                                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-400/25 bg-red-500/10 px-4 py-3 text-sm text-red-200"
+                            >
+                                <p className="min-w-0 flex-1">{error}</p>
+                                {canRetry && (
+                                    <RetryButton
+                                        onClick={retryLastMessage}
+                                        disabled={loading}
+                                    />
+                                )}
                             </div>
                         )}
 
@@ -888,35 +1316,77 @@ function Chat() {
                     onSubmit={handleSubmit}
                     className="mx-auto w-full max-w-3xl overflow-hidden rounded-2xl border border-line bg-ink-900/95 shadow-[0_20px_60px_rgba(0,0,0,0.35)] transition focus-within:border-signal/40 focus-within:shadow-[0_0_0_1px_rgba(201,242,122,0.12),0_20px_60px_rgba(0,0,0,0.4)]"
                 >
-                    <div className="flex items-center justify-between gap-3 border-b border-line/60 px-4 py-2">
+                    <div className="flex items-center gap-3 border-b border-line/60 px-4 py-2">
                         <span className="font-mono text-[9px] uppercase tracking-[0.22em] text-faint">
                             Prompt
-                        </span>
-                        <span
-                            className={`font-mono text-[10px] tabular-nums ${
-                                message.length >= MAX_MESSAGE_LENGTH
-                                    ? "text-red-300"
-                                    : "text-faint"
-                            }`}
-                            title={`Messages can contain up to ${MAX_MESSAGE_LENGTH.toLocaleString()} characters`}
-                        >
-                            {message.length.toLocaleString()} /{" "}
-                            {MAX_MESSAGE_LENGTH.toLocaleString()}
                         </span>
                     </div>
 
                     <div className="px-3 pt-2 sm:px-4">
+                        {documents.length > 0 && (
+                            <div className="mb-2 flex flex-wrap gap-1.5">
+                                {documents.map((document) => (
+                                    <span
+                                        key={document.documentId}
+                                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-glacier/30 bg-glacier/10 px-2 py-1 font-mono text-[10px] text-glacier"
+                                    >
+                                        <svg
+                                            className="h-3 w-3 shrink-0"
+                                            fill="none"
+                                            stroke="currentColor"
+                                            viewBox="0 0 24 24"
+                                            aria-hidden="true"
+                                        >
+                                            <path
+                                                strokeLinecap="round"
+                                                strokeLinejoin="round"
+                                                strokeWidth={1.8}
+                                                d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+                                            />
+                                        </svg>
+                                        <span className="truncate">
+                                            {document.fileName}
+                                        </span>
+                                        <span className="shrink-0 text-glacier/60">
+                                            {document.pagesRead}p
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                removeDocument(
+                                                    document.documentId
+                                                )
+                                            }
+                                            aria-label={`Remove ${document.fileName}`}
+                                            title="Remove document"
+                                            className="shrink-0 rounded p-0.5 text-current opacity-70 transition hover:opacity-100"
+                                        >
+                                            ×
+                                        </button>
+                                    </span>
+                                ))}
+                            </div>
+                        )}
+
                         <textarea
                             ref={inputRef}
                             rows={1}
                             value={message}
                             onChange={(e) => setMessage(e.target.value)}
                             onKeyDown={handleKeyDown}
-                            placeholder="Ask anything, paste notes, or import a PDF..."
+                            placeholder={
+                                documents.length
+                                    ? "Ask a question about the attached document..."
+                                    : "Ask anything, paste notes, or attach a PDF..."
+                            }
                             aria-label="Message"
                             maxLength={MAX_MESSAGE_LENGTH}
                             disabled={loading || isImportingPdf}
-                            className="max-h-48 min-h-12 w-full resize-none overflow-y-auto bg-transparent px-1 py-2 text-sm leading-7 text-chalk outline-none placeholder:text-faint disabled:cursor-not-allowed disabled:opacity-60 sm:text-base"
+                            className={`${
+                                composerExpanded
+                                    ? "max-h-[30rem]"
+                                    : "max-h-48"
+                            } min-h-12 w-full resize-none overflow-y-auto bg-transparent px-1 py-2 text-sm leading-7 text-chalk outline-none placeholder:text-faint disabled:cursor-not-allowed disabled:opacity-60 sm:text-base`}
                         />
 
                         {pdfStatus && (
@@ -950,11 +1420,9 @@ function Chat() {
                                     ) : pdfStatus.status === "success" ? (
                                         <>
                                             <span className="font-semibold">
-                                                Imported {pdfStatus.fileName}
+                                                Indexed {pdfStatus.fileName}
                                             </span>{" "}
                                             <span className="ml-1">
-                                                {pdfStatus.chars.toLocaleString()}{" "}
-                                                characters from{" "}
                                                 {pdfStatus.pagesRead}{" "}
                                                 {pdfStatus.pagesRead === 1
                                                     ? "page"
@@ -962,14 +1430,14 @@ function Chat() {
                                                 {pdfStatus.pageCount >
                                                 pdfStatus.pagesRead
                                                     ? ` of ${pdfStatus.pageCount}`
-                                                    : ""}
-                                                .
+                                                    : ""}{" "}
+                                                into {pdfStatus.chunks}{" "}
+                                                searchable chunks. Ask a
+                                                question below.
                                             </span>{" "}
                                             {pdfStatus.truncated && (
                                                 <span className="ml-1">
-                                                    {pdfStatus.charLimitHit
-                                                        ? "Text was shortened to fit the message limit."
-                                                        : `Only the first ${pdfStatus.pagesRead} pages were read.`}
+                                                    {`Only the first ${pdfStatus.pagesRead} pages were indexed.`}
                                                 </span>
                                             )}
                                         </>
@@ -1012,8 +1480,8 @@ function Chat() {
                             type="button"
                             onClick={() => pdfInputRef.current?.click()}
                             disabled={loading || isImportingPdf}
-                            aria-label="Import PDF"
-                            title="Import text from a text-based PDF (processed in your browser)"
+                            aria-label="Attach PDF"
+                            title="Attach a text-based PDF. It is indexed in your browser and only relevant excerpts are sent."
                             className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-ink-800 px-2.5 font-mono text-[10px] uppercase tracking-[0.12em] text-mist transition hover:border-line-bright hover:text-chalk disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             <svg
@@ -1033,6 +1501,44 @@ function Chat() {
                             <span className="hidden sm:inline">
                                 {isImportingPdf ? "Reading" : "PDF"}
                             </span>
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={() =>
+                                setComposerExpanded((current) => !current)
+                            }
+                            aria-label={
+                                composerExpanded
+                                    ? "Collapse prompt editor"
+                                    : "Expand prompt editor"
+                            }
+                            aria-expanded={composerExpanded}
+                            title={
+                                composerExpanded
+                                    ? "Collapse prompt"
+                                    : "Expand prompt"
+                            }
+                            className="flex h-9 shrink-0 items-center justify-center rounded-lg border border-line bg-ink-800 px-2 text-mist transition hover:border-line-bright hover:text-chalk"
+                        >
+                            <svg
+                                className="h-4 w-4"
+                                fill="none"
+                                stroke="currentColor"
+                                viewBox="0 0 24 24"
+                                aria-hidden="true"
+                            >
+                                <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    strokeWidth={1.8}
+                                    d={
+                                        composerExpanded
+                                            ? "M9 9V4m0 5H4m11 0V4m0 5h5M9 15v5m0-5H4m11 0v5m0-5h5"
+                                            : "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"
+                                    }
+                                />
+                            </svg>
                         </button>
 
                         <label className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-ink-800 py-1 pl-2 pr-1">
@@ -1118,7 +1624,8 @@ function Chat() {
                         <button
                             type="submit"
                             disabled={
-                                !message.trim() ||
+                                (!message.trim() &&
+                                    documents.length === 0) ||
                                 loading ||
                                 isImportingPdf
                             }
@@ -1147,7 +1654,7 @@ function Chat() {
                     <span>
                         Enter to send · Shift+Enter newline · / to focus
                     </span>
-                    <span>PDF file stays local</span>
+                    <span>PDF stays in your browser · only excerpts are sent</span>
                 </div>
             </div>
 
@@ -1170,10 +1677,10 @@ function Chat() {
                         </svg>
                     </div>
                     <p className="mt-3 font-display text-lg font-semibold text-chalk">
-                        Drop to import PDF
+                        Drop to attach PDF
                     </p>
                     <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.16em] text-faint">
-                        Text is extracted locally, then added to your prompt
+                        Indexed locally so you can ask questions about it
                     </p>
                 </div>
             )}

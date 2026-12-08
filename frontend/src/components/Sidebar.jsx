@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import "./Sidebar.css";
-import { useThreads, useActiveThread } from "../context/ChatContext.jsx";
+import { useThreads, useActiveThread, useChatContext } from "../context/ChatContext.jsx";
 import ProgressModal from "./ProgressModal.jsx";
 
 const COLLAPSED_KEY = "t2v.sidebar.collapsed";
@@ -21,6 +21,29 @@ function Sidebar() {
     const { threads, createThread, deleteThread } = useThreads();
 
     const { activeThreadId, switchThread } = useActiveThread();
+    const { openPractice, openQuiz } = useChatContext();
+
+    const handleRetryPractice = (item) => {
+        if (!item) return;
+
+        setProgressOpen(false);
+        openPractice({
+            threadId: item.threadId,
+            messageIndex: item.messageIndex,
+            exerciseId: item.exerciseId,
+        });
+    };
+
+    const handleOpenQuiz = (item) => {
+        if (!item?.quizId || !item.threadId) return;
+
+        setProgressOpen(false);
+        openQuiz({
+            quizId: item.quizId,
+            threadId: item.threadId,
+            messageIndex: item.messageIndex,
+        });
+    };
 
     useEffect(() => {
         try {
@@ -371,6 +394,8 @@ function Sidebar() {
             <ProgressModal
                 open={progressOpen}
                 onClose={() => setProgressOpen(false)}
+                onRetryPractice={handleRetryPractice}
+                onOpenQuiz={handleOpenQuiz}
             />
         </>
     );

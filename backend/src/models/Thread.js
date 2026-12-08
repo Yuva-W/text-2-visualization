@@ -16,6 +16,12 @@ const messageSchema = new mongoose.Schema(
             type: mongoose.Schema.Types.Mixed,
             default: null,
         },
+        // Page citations for answers grounded in an attached PDF. The PDF
+        // itself stays in the browser; only the retrieved excerpts are stored.
+        sources: {
+            type: mongoose.Schema.Types.Mixed,
+            default: undefined,
+        },
     },
     {
         timestamps: true,

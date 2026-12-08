@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { getProgress } from "../services/api.js";
+import { clearHistory, getProgress } from "../services/api.js";
 import { getSessionId } from "../utils/session.js";
+import { DIAGRAM_PRACTICE_ENABLED } from "../config/features.js";
 
 function StatCard({ label, value }) {
     return (
@@ -26,10 +27,13 @@ function formatDate(value) {
     });
 }
 
-function ProgressModal({ open, onClose }) {
+function ProgressModal({ open, onClose, onRetryPractice, onOpenQuiz }) {
     const [status, setStatus] = useState("idle");
     const [progress, setProgress] = useState(null);
     const [error, setError] = useState("");
+    const [confirmClear, setConfirmClear] = useState(false);
+    const [clearing, setClearing] = useState(false);
+    const [clearError, setClearError] = useState("");
 
     useEffect(() => {
         if (!open) return undefined;
@@ -39,6 +43,8 @@ function ProgressModal({ open, onClose }) {
         // eslint-disable-next-line react-hooks/set-state-in-effect
         setStatus("loading");
         setError("");
+        setConfirmClear(false);
+        setClearError("");
 
         getProgress(getSessionId())
             .then((data) => {
@@ -75,6 +81,13 @@ function ProgressModal({ open, onClose }) {
 
     if (!open) return null;
 
+    const practiceTotal = progress?.practice?.totalConnections || 0;
+    const hasAnyHistory =
+        (progress?.totalAttempts || 0) > 0 || practiceTotal > 0;
+    const hasVisibleHistory =
+        (progress?.totalAttempts || 0) > 0 ||
+        (DIAGRAM_PRACTICE_ENABLED && practiceTotal > 0);
+
     const retry = () => {
         setStatus("loading");
         setError("");
@@ -88,6 +101,35 @@ function ProgressModal({ open, onClose }) {
                 setError(err.message || "Failed to load progress");
                 setStatus("error");
             });
+    };
+
+    const handleClearHistory = async () => {
+        if (clearing) return;
+
+        setClearing(true);
+        setClearError("");
+
+        try {
+            await clearHistory(getSessionId());
+        } catch (err) {
+            setClearError(err.message || "Failed to clear history");
+            setClearing(false);
+            return;
+        }
+
+        setConfirmClear(false);
+        setStatus("loading");
+
+        try {
+            const data = await getProgress(getSessionId());
+            setProgress(data);
+            setStatus("ready");
+        } catch (err) {
+            setError(err.message || "Failed to load progress");
+            setStatus("error");
+        } finally {
+            setClearing(false);
+        }
     };
 
     return (
@@ -114,7 +156,9 @@ function ProgressModal({ open, onClose }) {
                             Your progress
                         </h2>
                         <p className="mt-0.5 text-xs text-faint">
-                            Quiz attempts from this browser session
+                            {DIAGRAM_PRACTICE_ENABLED
+                                ? "Quiz attempts and diagram practice from this browser session"
+                                : "Quiz attempts from this browser session"}
                         </p>
                     </div>
 
@@ -193,17 +237,203 @@ function ProgressModal({ open, onClose }) {
                                 />
                             </div>
 
-                            {progress.totalAttempts === 0 && (
+                            {DIAGRAM_PRACTICE_ENABLED && progress.practice && (
+                                <section className="mt-6">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <h3 className="text-xs font-semibold uppercase tracking-wider text-faint">
+                                            Diagram practice
+                                        </h3>
+                                        <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-faint">
+                                            {progress.practice
+                                                .totalConnections || 0}{" "}
+                                            attempt
+                                            {progress.practice
+                                                .totalConnections === 1
+                                                ? ""
+                                                : "s"}
+                                        </span>
+                                    </div>
+
+                                    {progress.practice.totalConnections >
+                                    0 ? (
+                                        <>
+                                            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                                                <StatCard
+                                                    label="Attempts"
+                                                    value={
+                                                        progress.practice
+                                                            .totalConnections
+                                                    }
+                                                />
+                                                <StatCard
+                                                    label="First try"
+                                                    value={`${progress.practice.firstTryPercent}%`}
+                                                />
+                                                <StatCard
+                                                    label="Hints"
+                                                    value={
+                                                        progress.practice
+                                                            .hintUses
+                                                    }
+                                                />
+                                                <StatCard
+                                                    label="To retry"
+                                                    value={
+                                                        progress.practice
+                                                            .missedConnections
+                                                            ?.length || 0
+                                                    }
+                                                />
+                                            </div>
+
+                                            {progress.practice
+                                                .missedConnections?.length >
+                                            0 ? (
+                                                <div className="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/5 p-3">
+                                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                                        <div>
+                                                            <p className="text-xs font-semibold text-amber-100">
+                                                                Connections
+                                                                still to
+                                                                rebuild
+                                                            </p>
+                                                            <p className="mt-0.5 text-[11px] leading-5 text-amber-200/70">
+                                                                Missed or
+                                                                answered with
+                                                                a hint. Reopen
+                                                                the exercise
+                                                                and try the
+                                                                connection
+                                                                again.
+                                                            </p>
+                                                        </div>
+                                                        {typeof onRetryPractice ===
+                                                            "function" && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    onRetryPractice(
+                                                                        progress
+                                                                            .practice
+                                                                            .missedConnections[0]
+                                                                    )
+                                                                }
+                                                                className="rounded-lg bg-signal px-3 py-1.5 text-xs font-semibold text-ink-950 transition hover:bg-signal-dim"
+                                                            >
+                                                                Retry missed
+                                                                connections
+                                                            </button>
+                                                        )}
+                                                    </div>
+
+                                                    <div className="mt-2 space-y-1.5">
+                                                        {progress.practice.missedConnections.map(
+                                                            (item) => (
+                                                                <div
+                                                                    key={
+                                                                        item.key
+                                                                    }
+                                                                    className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-ink-900/60 px-3 py-2"
+                                                                >
+                                                                    <div className="min-w-0">
+                                                                        <p className="truncate text-xs text-mist">
+                                                                            {
+                                                                                item.fromLabel
+                                                                            }{" "}
+                                                                            <span className="text-faint">
+                                                                                →
+                                                                            </span>{" "}
+                                                                            {item.label ||
+                                                                                "next step"}{" "}
+                                                                            <span className="text-faint">
+                                                                                → ?
+                                                                            </span>
+                                                                        </p>
+                                                                        <p className="truncate text-[10px] text-faint">
+                                                                            {item.exerciseTitle ||
+                                                                                item.topic}
+                                                                            {item.usedHint
+                                                                                ? " · hint used"
+                                                                                : ""}
+                                                                            {" · "}
+                                                                            {
+                                                                                item.attempts
+                                                                            }{" "}
+                                                                            attempt
+                                                                            {item.attempts ===
+                                                                            1
+                                                                                ? ""
+                                                                                : "s"}
+                                                                        </p>
+                                                                    </div>
+                                                                    {typeof onRetryPractice ===
+                                                                        "function" && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() =>
+                                                                                onRetryPractice(
+                                                                                    item
+                                                                                )
+                                                                            }
+                                                                            className="shrink-0 rounded-md border border-amber-400/30 px-2 py-1 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-400/10"
+                                                                        >
+                                                                            Retry
+                                                                        </button>
+                                                                    )}
+                                                                </div>
+                                                            )
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <p className="mt-2 text-xs text-signal/80">
+                                                    Every practised connection
+                                                    is correct. Keep it up.
+                                                </p>
+                                            )}
+                                        </>
+                                    ) : (
+                                        <div className="mt-2 rounded-xl border border-dashed border-line bg-ink-800 p-4 text-center">
+                                            <p className="text-sm font-medium text-chalk">
+                                                No diagram practice yet
+                                            </p>
+                                            <p className="mt-1 text-xs leading-5 text-faint">
+                                                Open a flowchart or state
+                                                diagram and choose{" "}
+                                                <span className="text-mist">
+                                                    Practise
+                                                </span>{" "}
+                                                to rebuild one connection from
+                                                memory.
+                                            </p>
+                                        </div>
+                                    )}
+                                </section>
+                            )}
+
+                            {!hasVisibleHistory && (
                                 <div className="mt-5 rounded-xl border border-dashed border-line bg-ink-800 p-6 text-center">
                                     <p className="text-sm font-medium text-chalk">
-                                        No quiz attempts yet
+                                        No attempts yet
                                     </p>
                                     <p className="mt-1 text-xs leading-5 text-faint">
                                         Open an explanation and choose{" "}
                                         <span className="text-mist">
                                             Quiz me
                                         </span>{" "}
-                                        to start tracking your progress.
+                                        for a quiz
+                                        {DIAGRAM_PRACTICE_ENABLED
+                                            ? ", or open a flowchart or state diagram and choose "
+                                            : "."}
+                                        {DIAGRAM_PRACTICE_ENABLED && (
+                                            <>
+                                                <span className="text-mist">
+                                                    Practise
+                                                </span>{" "}
+                                                to rebuild a connection from
+                                                memory.
+                                            </>
+                                        )}
                                     </p>
                                 </div>
                             )}
@@ -272,11 +502,29 @@ function ProgressModal({ open, onClose }) {
                                                           100
                                                   )
                                                 : 0;
+                                            const canOpen =
+                                                typeof onOpenQuiz ===
+                                                    "function" &&
+                                                Boolean(attempt.threadId);
 
                                             return (
-                                                <div
+                                                <button
                                                     key={attempt.attemptId}
-                                                    className="flex items-center justify-between gap-3 rounded-lg border border-line px-3 py-2"
+                                                    type="button"
+                                                    disabled={!canOpen}
+                                                    onClick={() =>
+                                                        onOpenQuiz(attempt)
+                                                    }
+                                                    title={
+                                                        canOpen
+                                                            ? "Open this stored quiz"
+                                                            : undefined
+                                                    }
+                                                    className={`flex w-full items-center justify-between gap-3 rounded-lg border border-line px-3 py-2 text-left transition ${
+                                                        canOpen
+                                                            ? "hover:border-signal/40 hover:bg-ink-800"
+                                                            : "disabled:cursor-default"
+                                                    }`}
                                                 >
                                                     <div className="min-w-0">
                                                         <p className="truncate text-sm text-mist">
@@ -295,6 +543,23 @@ function ProgressModal({ open, onClose }) {
                                                                 attempt.createdAt
                                                             )}
                                                         </p>
+                                                        {attempt.baselineScore !==
+                                                            null &&
+                                                            attempt.baselineScore !==
+                                                                undefined && (
+                                                                <p className="text-[11px] text-glacier">
+                                                                    Review
+                                                                    follow-up ·
+                                                                    was{" "}
+                                                                    {
+                                                                        attempt.baselineScore
+                                                                    }
+                                                                    /
+                                                                    {
+                                                                        attempt.total
+                                                                    }
+                                                                </p>
+                                                            )}
                                                     </div>
                                                     <span
                                                         className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${
@@ -308,13 +573,85 @@ function ProgressModal({ open, onClose }) {
                                                         {attempt.score}/
                                                         {attempt.total}
                                                     </span>
-                                                </div>
+                                                </button>
                                             );
                                         })}
                                     </div>
                                 </section>
                             )}
                         </>
+                    )}
+
+                    {status === "ready" && progress && hasAnyHistory && (
+                        <section className="mt-6 rounded-xl border border-line bg-ink-800/60 p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-mist">
+                                        Clear history
+                                    </p>
+                                    <p className="mt-0.5 text-[11px] leading-5 text-faint">
+                                        Remove quiz and diagram practice
+                                        history for this browser session.
+                                    </p>
+                                </div>
+
+                                {!confirmClear && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setClearError("");
+                                            setConfirmClear(true);
+                                        }}
+                                        className="rounded-lg border border-red-400/30 px-3 py-1.5 text-xs text-red-200 transition hover:bg-red-500/10"
+                                    >
+                                        Clear history
+                                    </button>
+                                )}
+                            </div>
+
+                            {confirmClear && (
+                                <div className="mt-3 rounded-lg border border-red-400/25 bg-red-500/10 p-3">
+                                    <p className="text-xs leading-5 text-red-100">
+                                        This cannot be undone. Quiz attempts,
+                                        scores, and diagram practice attempts
+                                        for this session will be deleted.
+                                    </p>
+
+                                    {clearError && (
+                                        <p
+                                            className="mt-2 rounded-md bg-red-950/40 px-2 py-1.5 text-[11px] text-red-200"
+                                            aria-live="polite"
+                                        >
+                                            {clearError}
+                                        </p>
+                                    )}
+
+                                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={handleClearHistory}
+                                            disabled={clearing}
+                                            className="rounded-lg bg-red-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-400 disabled:cursor-not-allowed disabled:opacity-50"
+                                        >
+                                            {clearing
+                                                ? "Clearing..."
+                                                : "Yes, clear history"}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setConfirmClear(false);
+                                                setClearError("");
+                                            }}
+                                            disabled={clearing}
+                                            className="rounded-lg border border-line px-3 py-1.5 text-xs text-mist transition hover:border-line-bright hover:text-chalk disabled:cursor-not-allowed disabled:opacity-50"
+                                        >
+                                            Cancel
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </section>
                     )}
 
                     <p className="mt-6 text-[10px] leading-4 text-faint">

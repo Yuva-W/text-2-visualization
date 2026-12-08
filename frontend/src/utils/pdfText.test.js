@@ -3,10 +3,7 @@ import assert from "node:assert/strict";
 
 import {
     PDF_MAX_FILE_BYTES,
-    PDF_MIN_IMPORT_CHARS,
-    extractPdfText,
     formatFileSize,
-    mergePdfText,
     normalizePdfText,
     validatePdfFile,
 } from "./pdfText.js";
@@ -75,49 +72,4 @@ test("normalizePdfText trims whitespace and keeps paragraph breaks", () => {
     );
 });
 
-test("mergePdfText adds imported text to an empty draft", () => {
-    const result = mergePdfText("", "PDF text");
 
-    assert.equal(result.text, "PDF text");
-    assert.equal(result.clipped, false);
-});
-
-test("mergePdfText appends imported text to an existing draft", () => {
-    const result = mergePdfText("Summarize this:", "PDF text");
-
-    assert.equal(result.text, "Summarize this:\n\nPDF text");
-    assert.equal(result.clipped, false);
-});
-
-test("mergePdfText clips imported text to the message limit", () => {
-    const result = mergePdfText("", "x".repeat(200), 120);
-
-    assert.equal(result.text.length, 120);
-    assert.equal(result.clipped, true);
-});
-
-test("mergePdfText rejects imports without enough room", () => {
-    assert.throws(
-        () =>
-            mergePdfText(
-                "x".repeat(120 - PDF_MIN_IMPORT_CHARS + 1),
-                "PDF text",
-                120
-            ),
-        /not enough room/i
-    );
-});
-
-test("extractPdfText rejects imports without enough room", async () => {
-    await assert.rejects(
-        extractPdfText(
-            {
-                name: "notes.pdf",
-                type: "application/pdf",
-                size: 1024,
-            },
-            { maxChars: PDF_MIN_IMPORT_CHARS - 1 }
-        ),
-        /not enough room/i
-    );
-});
